@@ -7,7 +7,7 @@ import { resolveMcpEndpoint } from './config.js';
 import { SERVER_NAME, SERVER_VERSION } from './server/mcp-server.js';
 import { registerTools } from './tools/index.js';
 
-/** Long enough for wait_for_reply (max 300 s) plus slack. */
+/** Generous, because call_request rings for up to 60 s and media downloads can take minutes. */
 const CALL_TIMEOUT_MS = 330_000;
 
 /**

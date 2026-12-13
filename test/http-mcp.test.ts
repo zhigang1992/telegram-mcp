@@ -49,6 +49,22 @@ describe('daemon MCP HTTP endpoint', () => {
     await c.close();
   });
 
+  test('offers exactly these Telegram tools', () => {
+    expect(registerTools().map((t) => t.name).sort()).toEqual([
+      'call_request',
+      'dialogs_getInfo',
+      'dialogs_list',
+      'messages_getHistory',
+      'messages_getRecent',
+      'messages_search',
+      'messages_sendText',
+      'status_getCurrent',
+      'status_listAvailable',
+      'status_listCollectibles',
+      'status_setEmoji',
+    ]);
+  });
+
   test('/health needs no token and reports an outage as 503', async () => {
     const url = http.url.replace('/mcp', '/health');
     expect((await fetch(url)).status).toBe(200);
