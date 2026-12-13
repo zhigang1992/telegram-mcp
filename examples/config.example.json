@@ -1,0 +1,45 @@
+{
+  "telegram": {
+    "apiId": 123456,
+    "apiHash": "your_api_hash",
+    "storagePath": "/Users/you/telegram-mcp/bot-data/session"
+  },
+  "mcp": {
+    "host": "127.0.0.1",
+    "port": 7787
+  },
+  "catchUp": {
+    "enabled": true,
+    "historyChats": [],
+    "includeRouteChats": true,
+    "maxMessagesPerChat": 500
+  },
+  "delivery": {
+    "timeoutMs": 15000,
+    "maxAttempts": 0,
+    "baseDelayMs": 2000,
+    "maxDelayMs": 1800000
+  },
+  "routes": [
+    {
+      "name": "ops-alerts",
+      "url": "https://hooks.example.com/telegram/ops",
+      "secret": "change-me-ops",
+      "filters": {
+        "chats": ["@ops_team", -1001234567890],
+        "regex": ["\\b(alert|down|incident)\\b"],
+        "outgoing": "exclude"
+      }
+    },
+    {
+      "name": "direct-messages",
+      "url": "https://n8n.example.com/webhook/telegram-dm",
+      "headers": { "Authorization": "Bearer n8n-token" },
+      "filters": {
+        "chatTypes": ["private"],
+        "excludeSenders": ["@SpamBot"],
+        "outgoing": "include"
+      }
+    }
+  ]
+}

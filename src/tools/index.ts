@@ -1,7 +1,7 @@
 import type { TelegramClient } from '@mtcute/bun';
 import { messageTools, handleMessageTools } from './message-tools.js';
 import { dialogTools, handleDialogTools } from './dialog-tools.js';
-import { waitTools, handleWaitTools, setupMessageListener } from './wait-tools.js';
+import { waitTools, handleWaitTools, notifyWaiters } from './wait-tools.js';
 import { callTools, handleCallTools } from './call-tools.js';
 import { statusTools, handleStatusTools } from './status-tools.js';
 
@@ -46,4 +46,4 @@ export async function handleToolCall(
   throw new Error(`Unknown tool: ${name}`);
 }
 
-export { setupMessageListener };
+export { notifyWaiters };
