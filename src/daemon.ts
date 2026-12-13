@@ -16,7 +16,6 @@ import { acquireSessionLock, LockHeldError, lockPathFor } from './lock.js';
 import { createLogger } from './logger.js';
 import { startHttpServer } from './server/http-server.js';
 import { createMcpServer, SERVER_VERSION } from './server/mcp-server.js';
-import { notifyWaiters } from './tools/index.js';
 
 /** Exit code when another process holds the session (launchd retries later). */
 export const EXIT_LOCKED = 75;
@@ -92,11 +91,6 @@ export async function runDaemon(configArg?: string) {
 
   const dp = Dispatcher.for(client);
   dp.onNewMessage((msg) => {
-    try {
-      notifyWaiters(msg);
-    } catch (e: any) {
-      log('warn', `wait_for_reply listener failed: ${e?.message ?? e}`);
-    }
     try {
       forwarder.ingest(normalizeMessage(msg), 'update');
     } catch (e: any) {

@@ -1,609 +1,472 @@
 # telegram-mcp
 
-A Model Context Protocol (MCP) server for interacting with Telegram using mtcute.
+Connects your own Telegram account to AI agents and to your own services. One
+long-running daemon owns the Telegram session and:
 
-## Features
+- **forwards new messages to webhooks**, with filters, signatures and retries;
+- **serves MCP tools** for reading, searching and sending messages, over HTTP
+  or through a stdio proxy.
 
-- Send text messages to chats
-- Wait for incoming messages in specific chats
-- Read messages from chats
-- Search messages
-- List and get information about dialogs (chats)
-- Get recent messages across all chats
-- Set and inspect emoji-status IDs for accounts and channels
-- Runs as one local daemon (sole owner of the session) with an HTTP MCP endpoint and a stdio proxy
-- Forwards new messages to webhooks through configurable routes, with signing, retries and catch-up
-- Manages routes from the command line and offers a health check for uptime monitors
+To react to incoming messages, use a webhook route. The MCP tools only act when
+called; none of them waits for a message.
 
-## Installation
+## Quick start: send one chat to a webhook
 
-### Option 1: Download Pre-built Binary
+This needs a running daemon; see [Setup](#setup).
 
-Download the latest release for your platform from the [releases page](https://github.com/zhigang1992/telegram-mcp/releases):
-
-- **macOS (Apple Silicon)**: `telegram-mcp-darwin-arm64.tar.gz`
-- **macOS (Intel)**: `telegram-mcp-darwin-x64.tar.gz`
-- **Linux**: `telegram-mcp-linux-x64.tar.gz`
-- **Windows**: `telegram-mcp-win-x64.exe.zip`
-
-Extract the archive and make the binary executable (Unix systems):
 ```bash
-tar -xzf telegram-mcp-*.tar.gz
-chmod +x telegram-mcp
+# A secret, so that the receiver can check who is calling
+(umask 077; openssl rand -hex 32 > webhook-secret)
+
+# A private chat with one person
+telegram-mcp webhook add --name from-alice --chat=@example_user \
+  --url https://hooks.example.com/telegram --secret-file webhook-secret
+
+# Or a group or channel, by numeric id
+telegram-mcp webhook add --name ops --chat=-1001234567890 \
+  --url https://hooks.example.com/telegram --secret-file webhook-secret
+
+telegram-mcp webhook list
+telegram-mcp webhook test ops      # sends a sample payload to the URL
+telegram-mcp webhook remove ops
 ```
 
-### Option 2: Build from Source
+- `add` prints the title, type and id of the chat it found, and the running
+  daemon starts forwarding at once. Older messages are not sent.
+- Write numeric ids as `--chat=<id>`, with the equals sign, because group and
+  channel ids start with `-`. Channels and supergroups have ids like `-100…`,
+  basic groups `-…`, and a person's id is a plain positive number. The MCP tool
+  `dialogs_list` shows the ids of your chats.
+- Someone without a username can only be named by id. An id also keeps working
+  when a username changes.
+- **Name channels and large groups with `--chat`.** Telegram does not push all
+  of their messages, so a route without `--chat` can miss some
+  ([details](#which-messages-arrive)).
+- Your own messages are left out. Add `--outgoing include` to get both sides of
+  a conversation.
 
-1. Clone the repository and install dependencies:
-   ```bash
-   git clone git@github.com:zhigang1992/telegram-mcp.git
-   cd telegram-mcp
-   bun install
-   ```
+Next: [what the receiver gets and how to verify it](#receiving-webhooks).
 
-2. Build the executable:
-   ```bash
-   bun run build
-   ```
+## Setup
 
-## How it runs
+### 1. Install
 
-telegram-mcp runs as one long-lived **daemon**, the only process allowed to
-open your Telegram session. Everything else talks to it:
+With [Bun](https://bun.sh):
 
+```bash
+git clone https://github.com/zhigang1992/telegram-mcp.git
+cd telegram-mcp
+bun install
+bun run build      # creates ./telegram-mcp; put it on your PATH
 ```
- MCP client (stdio) ──> telegram-mcp (stdio proxy) ──┐
- MCP client (HTTP)  ─────────────────────────────────┼──> telegram-mcp daemon ──> Telegram (mtcute)
-                                                              │
-                                                              └─> webhook routes (retry queue in SQLite)
-```
 
-- `telegram-mcp daemon` owns the mtcute client and the session file. It takes
-  a lock (`<session>.lock`) and refuses to start (exit code 75) while another
-  telegram-mcp process holds it.
-- It serves MCP over Streamable HTTP at `http://127.0.0.1:7787/mcp`. Requests
-  need a bearer token.
-- `telegram-mcp` with no arguments (or `telegram-mcp stdio`) is a thin stdio
-  proxy to the daemon. It never connects to Telegram itself, so existing stdio
-  client configs keep working once the daemon runs.
-- New messages are matched against **routes** and POSTed to webhooks.
+Without building, use `bun src/main.ts` in place of `telegram-mcp`.
 
-All state lives in `~/.telegram-mcp` (override with `TELEGRAM_MCP_HOME`):
+The binaries on the releases page up to v1.0.3 and the npm package up to 1.2.1
+are older than the daemon and have no webhooks.
 
-| Path | What |
-| --- | --- |
-| `config.json` | configuration (below); use `--config` or `TELEGRAM_MCP_CONFIG` for another file |
-| `mcp-token` | MCP bearer token, created on the first daemon start (mode 600) |
-| `forwarder.sqlite` | dedupe log, per-chat cursors, webhook retry queue |
-| `logs/daemon.log` | daemon log |
-| `logs/launchd.log` | crash output when launchd runs the daemon |
+### 2. Configure
 
-## Getting started
-
-### 1. Config file
-
-Create `~/.telegram-mcp/config.json` and `chmod 600` it, because it holds your
-API hash and webhook secrets. Minimal:
+Get an API id and hash from https://my.telegram.org. Create
+`~/.telegram-mcp/config.json` and `chmod 600` it, because it holds secrets:
 
 ```json
 {
   "telegram": {
     "apiId": 123456,
     "apiHash": "your_api_hash",
-    "storagePath": "/absolute/path/to/bot-data/session"
+    "storagePath": "session"
   }
 }
 ```
 
-`storagePath` is the session file you already use (the `TELEGRAM_STORAGE_PATH`
-in your current MCP config). `apiId`, `apiHash` and `storagePath` can also
-come from the `API_ID`, `API_HASH` and `TELEGRAM_STORAGE_PATH` environment
-variables. Relative paths are resolved against the config file's directory.
+`storagePath` is the session file; a relative path starts at the config file's
+directory. To keep using an existing session, give its path.
 
-### 2. Log in (only if you have no session yet)
-
-Get API credentials from https://my.telegram.org, then:
+### 3. Log in
 
 ```bash
 telegram-mcp login
 ```
 
-This prompts for phone number, code and 2FA password and writes the session
-file. It refuses to run while the daemon is running. If you already have a
-session file, skip this step: the daemon reuses it. The daemon never prompts.
-If the session is not logged in, it exits with an error telling you to run
-`login`.
+This asks for phone number, code and 2FA password and writes the session file.
+Skip it if you already have one. The daemon itself never asks: without a valid
+session it exits with an error.
 
-### 3. Run the daemon
+### 4. Run the daemon
 
-In the foreground:
+`telegram-mcp daemon` runs it in the foreground. To keep it running, use **one**
+of these.
 
-```bash
-telegram-mcp daemon            # or, from source: bun run daemon
-```
-
-At login, with automatic restart (macOS launchd):
+pm2:
 
 ```bash
-scripts/install-launchd.sh --bin /absolute/path/to/telegram-mcp
-# from a source checkout:
-scripts/install-launchd.sh --bin "$PWD/src/main.ts"
-# only print the plist:
-scripts/install-launchd.sh --bin /absolute/path/to/telegram-mcp --print
-```
-
-The agent `app.telegram-mcp.daemon` starts at login. launchd restarts it when
-it exits with an error (`KeepAlive.SuccessfulExit = false`, 15 s throttle), and
-it logs to `~/.telegram-mcp/logs/`. Useful commands:
-
-```bash
-launchctl print gui/$(id -u)/app.telegram-mcp.daemon | head -20   # state
-launchctl kickstart -k gui/$(id -u)/app.telegram-mcp.daemon       # restart
-tail -f ~/.telegram-mcp/logs/daemon.log
-scripts/uninstall-launchd.sh                                       # remove
-```
-
-#### pm2 instead of launchd
-
-Use one or the other, not both: the second daemon would only fail on the
-session lock.
-
-```bash
-# from source
-pm2 start "$PWD/src/main.ts" --name telegram-mcp --interpreter "$(which bun)" --restart-delay 15000 -- daemon
-# compiled binary
 pm2 start /absolute/path/to/telegram-mcp --name telegram-mcp --interpreter none --restart-delay 15000 -- daemon
+# or from source
+pm2 start "$PWD/src/main.ts" --name telegram-mcp --interpreter "$(which bun)" --restart-delay 15000 -- daemon
 
 pm2 save                 # remember the process list
 pm2 startup              # prints the command that starts pm2 at boot
 pm2 restart telegram-mcp
 ```
 
-The daemon still writes its own log to `~/.telegram-mcp/logs/daemon.log`;
-`pm2 logs telegram-mcp` only shows crashes and library output.
+launchd (macOS, starts at login):
 
-#### If the daemon hangs at startup with no log output
+```bash
+scripts/install-launchd.sh --bin /absolute/path/to/telegram-mcp   # or "$PWD/src/main.ts"
+launchctl kickstart -k gui/$(id -u)/app.telegram-mcp.daemon       # restart
+scripts/uninstall-launchd.sh                                      # remove
+```
 
-Seen on a Mac whose home directory is on an external volume: `bun` started by
-launchd or pm2 hung while opening files, before the daemon could log anything,
-although the same command worked in a terminal. It later cleared up without a
-confirmed cause. One possibility is macOS waiting for a privacy permission for
-files on removable volumes. Things to check:
+The daemon logs to `~/.telegram-mcp/logs/daemon.log`. `pm2 logs` and
+`logs/launchd.log` only show crashes and library output.
 
-- an unanswered permission dialog on the Mac's screen;
-- System Settings → Privacy & Security → Files and Folders (Removable Volumes)
-  or Full Disk Access, for `bun` (or the compiled `telegram-mcp`) and for the
-  program that starts it;
-- whether `telegram-mcp daemon` starts from a terminal. Stop the hung process
-  first.
+### 5. Connect MCP clients
 
-#### Several accounts
+Stdio clients start `telegram-mcp` without arguments. That is a thin proxy to
+the daemon; it needs no Telegram settings and reconnects after a daemon restart.
 
-Run one daemon per account. Each needs its own home directory, session file,
-port, and service label or name. Set `telegram.storagePath` and `mcp.port` in
-each home's `config.json`, for example `~/.telegram-mcp-work/config.json` with
-port 7788, then:
+```json
+{
+  "mcpServers": {
+    "telegram": { "command": "/absolute/path/to/telegram-mcp" }
+  }
+}
+```
+
+HTTP clients connect to `http://127.0.0.1:7787/mcp` (Streamable HTTP) with the
+bearer token from `~/.telegram-mcp/mcp-token`, which the first start creates.
+For Claude Code:
+
+```bash
+claude mcp add --transport http telegram http://127.0.0.1:7787/mcp \
+  --header "Authorization: Bearer $(cat ~/.telegram-mcp/mcp-token)"
+```
+
+### One daemon per account
+
+A session can have only one owner. The daemon locks it (`<session>.lock`), and a
+second daemon on the same session exits with code 75. Versions without the
+daemon ignore the lock, so stop any that still use the session.
+
+For another account, run another daemon with its own home directory, session
+file, port and service name. Set `telegram.storagePath` and `mcp.port` in that
+home's `config.json`, then:
 
 ```bash
 export TELEGRAM_MCP_HOME=~/.telegram-mcp-work
-telegram-mcp login       # only if this account has no session file yet
-
-# launchd
-scripts/install-launchd.sh --bin /absolute/path/to/telegram-mcp --label app.telegram-mcp.work
-# or pm2
+telegram-mcp login
 pm2 start /absolute/path/to/telegram-mcp --name telegram-mcp-work --interpreter none --restart-delay 15000 -- daemon
+# or: scripts/install-launchd.sh --bin /absolute/path/to/telegram-mcp --label app.telegram-mcp.work
 ```
 
-The token, queue, dedupe log and daemon log live in that home, so nothing is
-shared. Do not set `TELEGRAM_MCP_CONFIG`, `TELEGRAM_STORAGE_PATH` or
-`TELEGRAM_MCP_TOKEN` globally, or the daemons will share them. A stdio client
-picks its account with `"env": { "TELEGRAM_MCP_HOME": "/Users/you/.telegram-mcp-work" }`;
-an HTTP client uses that daemon's port and token.
+`webhook` commands and stdio clients pick the account through the same
+`TELEGRAM_MCP_HOME`. Do not set `TELEGRAM_MCP_CONFIG`, `TELEGRAM_STORAGE_PATH`
+or `TELEGRAM_MCP_TOKEN` globally, or the daemons will share them.
 
-#### Health and status
+## Receiving webhooks
+
+Each message is a `POST` with `Content-Type: application/json`:
+
+```json
+{
+  "event": "message.new",
+  "deliveryId": "7d0c…",
+  "route": "ops",
+  "source": "update",
+  "message": {
+    "key": "-1001234567890:4711",
+    "id": 4711,
+    "date": "2026-01-01T08:00:00.000Z",
+    "editDate": null,
+    "text": "ALERT: db down",
+    "isOutgoing": false,
+    "isService": false,
+    "chat": { "id": -1001234567890, "type": "supergroup", "title": "Example Ops", "username": null },
+    "sender": { "id": 123456789, "type": "user", "displayName": "Example User", "username": "example_user", "isBot": false },
+    "replyTo": { "messageId": 4700, "threadId": null, "isForumTopic": false, "quoteText": null },
+    "threadId": null,
+    "isForwarded": false,
+    "groupedId": null,
+    "media": { "type": "photo", "width": 1280, "height": 720 },
+    "link": "https://t.me/c/1234567890/4711"
+  }
+}
+```
+
+| Field | Notes |
+| --- | --- |
+| `event` | `message.new`, or `webhook.test` from `webhook test`, which also sets `"test": true` |
+| `source` | `update`: announced by Telegram; `history`: found by reading the chat's history |
+| `message.key` | `<chat id>:<message id>` |
+| `message.chat.type` | `private`, `bot`, `group`, `supergroup`, `channel`, `gigagroup` or `monoforum`. In a private chat, `chat` is the other person |
+| `message.sender.type` | `user`, or `chat` for channel posts and anonymous admins |
+| `message.replyTo` | `null` unless the message is a reply or belongs to a forum topic |
+| `message.groupedId` | the same for all items of an album; each item is its own delivery |
+| `message.media` | `null`, or `type` plus fields such as `fileName`, `mimeType`, `fileSize`, `duration`. The file itself is not sent |
+| `message.link` | `null` in private chats and basic groups |
+
+Edits and deletions are not forwarded.
+
+Headers, besides the route's own:
+
+| Header | Value |
+| --- | --- |
+| `X-Telegram-MCP-Delivery` | `deliveryId`; the same on every retry |
+| `X-Telegram-MCP-Route` | route name, percent-encoded if it is not plain ASCII |
+| `X-Telegram-MCP-Attempt` | 1, 2, 3… |
+| `X-Telegram-MCP-Timestamp` | unix seconds when this attempt was sent |
+| `X-Telegram-MCP-Signature` | only if the route has a secret: `sha256=` + hex HMAC-SHA256 of `<timestamp>.<raw body>` |
+
+### Verifying the signature
+
+Compute the HMAC over the body bytes as received, not over re-encoded JSON. A
+complete receiver for Node or Bun:
+
+```js
+import { createHmac, timingSafeEqual } from 'node:crypto';
+import { createServer } from 'node:http';
+
+const secret = process.env.WEBHOOK_SECRET; // the file's content, without the newline
+if (!secret) throw new Error('WEBHOOK_SECRET is not set');
+
+function verify(headers, rawBody) {
+  const timestamp = headers['x-telegram-mcp-timestamp'] ?? '';
+  if (!(Math.abs(Date.now() / 1000 - Number(timestamp)) < 300)) return false; // old request replayed
+  const expected = Buffer.from(
+    'sha256=' + createHmac('sha256', secret).update(`${timestamp}.`).update(rawBody).digest('hex'),
+  );
+  const actual = Buffer.from(headers['x-telegram-mcp-signature'] ?? '');
+  return actual.length === expected.length && timingSafeEqual(actual, expected);
+}
+
+createServer(async (req, res) => {
+  const chunks = [];
+  for await (const chunk of req) chunks.push(chunk);
+  const rawBody = Buffer.concat(chunks);
+  if (!verify(req.headers, rawBody)) return res.writeHead(401).end();
+  const { event, deliveryId, message } = JSON.parse(rawBody);
+  res.writeHead(204).end();
+  if (event === 'message.new') console.log(deliveryId, message.chat.title, message.text);
+}).listen(process.env.PORT ?? 3000);
+```
+
+### Delivery and retries
+
+- Answer with any 2xx within 15 seconds. Do slow work afterwards.
+- Everything else is retried: other status codes (also 4xx and redirects, which
+  are not followed), timeouts and connection errors. So answer 2xx to messages
+  you want to ignore.
+- Retries back off from 2 seconds to 30 minutes and by default never stop.
+  `Retry-After` is honoured up to that maximum. With `delivery.maxAttempts` set,
+  a delivery that keeps failing is given up and counted as `dead` in `/status`.
+- The queue is on disk and survives restarts. Delivery is at-least-once: skip a
+  `deliveryId` you have already handled.
+- Order is not guaranteed. Sort by `message.id` within a chat if it matters.
+- Each route gets its own delivery, so two routes to the same URL that match the
+  same message send it twice, with different `deliveryId`s.
+
+## Routes
+
+### Commands
+
+```bash
+telegram-mcp webhook add --name <name> --url <url> [filters]
+telegram-mcp webhook list
+telegram-mcp webhook test <name>
+telegram-mcp webhook disable <name>    # keeps undelivered messages
+telegram-mcp webhook enable <name>
+telegram-mcp webhook remove <name>     # gives up undelivered messages
+telegram-mcp webhook --help            # all options
+```
+
+- If the daemon is running, `add` looks up every chat and saves nothing if one
+  is not found (`--no-check` overrides this). If it is not running, changes
+  apply on its next start.
+- To change a route, remove it and add it again, or edit `config.json`.
+- `--secret-file` and `--header-file` read from a file, or from stdin with `-`,
+  which keeps secrets out of your shell history.
+- `list` hides secrets, header values, and credentials and query values in URLs.
+  It does show URL paths, which some services (Slack, Discord) treat as secret.
+- Routes cannot be changed through MCP, on purpose: a message could talk an
+  agent into forwarding your chats to someone else.
+
+### Filters
+
+A message goes to every route it matches. All filters of a route must match;
+within one list, any entry is enough. Without filters, a route matches every
+incoming message the daemon receives.
+
+| In `config.json` | Flag for `webhook add` | Meaning |
+| --- | --- | --- |
+| `chats` / `excludeChats` | `--chat` / `--exclude-chat` | chat ids or usernames |
+| `chatTypes` | `--chat-type` | the types listed under `message.chat.type` above |
+| `senders` / `excludeSenders` | `--sender` / `--exclude-sender` | sender ids or usernames |
+| `keywords` | `--keyword` | text contains any of these, ignoring case |
+| `regex`, `regexFlags` | `--regex`, `--regex-flags` | text matches any of these; flags default to `i`. With `keywords` also set, a keyword **or** a regex must match |
+| `excludeKeywords` | `--exclude-keyword` | drop messages that contain any of these |
+| `outgoing` | `--outgoing` | your own messages: `exclude` (default), `include` or `only` |
+| `hasMedia` | `--media` / `--no-media` | only messages with / without media |
+| `includeService` | `--include-service` | also joins, pins and other service messages |
+
+[`examples/config.example.json`](examples/config.example.json) shows routes in
+`config.json`.
+
+### Which messages arrive
+
+Telegram [may send few or no updates](https://core.telegram.org/api/updates#subscribing-to-updates-of-channelssupergroups)
+for some channels and supergroups, even to members, and does not say so. The
+daemon therefore watches the chats you name.
+
+**Chats named in an enabled route's `chats`, or in `catchUp.historyChats`:**
+
+- The first `watch.maxOpenChats` channels and supergroups are kept open, like a
+  chat on screen in a Telegram app. Their messages usually arrive within
+  seconds.
+- The history of every named chat is also read once per `watch.pollIntervalMs`,
+  so a message that was never pushed normally arrives within about a minute.
+  Chats are read one at a time, 2 seconds apart, so with more than about 30 a
+  round takes longer.
+- After a restart, messages sent in the meantime are delivered.
+- One read covers at most `catchUp.maxMessagesPerChat` messages. If there are
+  more, the oldest are skipped and a warning is logged. Messages deleted before
+  a read are not seen.
+
+**Routes that name no chats** get whatever Telegram pushes:
+
+- Private chats and basic groups are reliable in practice, also after downtime.
+- Channels and supergroups are **not guaranteed**, and the daemon cannot tell
+  that something is missing. Name the ones that matter.
+
+Messages sent with this daemon's own MCP tools are not pushed either, so
+`--outgoing include` sees them only in named chats.
+
+## Health and monitoring
 
 ```bash
 curl -s http://127.0.0.1:7787/health
 curl -s -H "Authorization: Bearer $(cat ~/.telegram-mcp/mcp-token)" http://127.0.0.1:7787/status
 ```
 
-`/status` shows the logged-in user, open MCP sessions, routes, watched chats
-(`open`, `polling` or `starting`) and queue counts (`pending`, `dead`).
-
-`/health` answers `200 {"ok":true}` while the Telegram connection is usable, and
-`503 {"ok":false,"reason":"..."}` otherwise:
+`/health` needs no token. It answers `200 {"ok":true}` while the Telegram
+connection is usable, otherwise `503 {"ok":false,"reason":"…"}`:
 
 | `reason` | Meaning |
 | --- | --- |
-| `disconnected` | no connection for over a minute; shorter reconnects are ignored |
+| `disconnected` | no connection for over a minute |
 | `no_response` | Telegram did not answer two checks in a row |
 | `unauthorized` | the session was logged out; stop the daemon and run `telegram-mcp login` |
 
-The daemon checks the connection itself about once a minute. Requests to
-`/health` only read the last result, so you can poll as often as you like.
+The daemon checks about once a minute and `/health` returns the last result, so
+you can poll it as often as you like. It does not cover webhooks: for those, see
+the `pending` and `dead` counts in `/status`, which also shows the account,
+routes and watched chats.
 
-#### Monitoring from another machine (Uptime Kuma)
-
-The main port listens on 127.0.0.1 only. To let a monitor on your network poll
-the daemon, add a second listener to `config.json` and restart the daemon:
-
-```json
-"health": { "host": "192.168.1.20", "port": 7790 }
-```
-
-`host` is this Mac's address on that network; give it a fixed one in your
-router, or use `0.0.0.0` for all interfaces. This listener serves only
-`/health`, without a token. It exposes no account, chats, routes or URLs, and
-neither `/mcp` nor `/status`. If the address is not available yet, for example
-before Wi-Fi is up, the daemon keeps retrying. If the macOS firewall is on,
-allow incoming connections for `bun` or `telegram-mcp`.
-
-In Uptime Kuma, add an **HTTP(s)** monitor for `http://192.168.1.20:7790/health`
-with accepted status codes 200-299. An interval of 60 s with 1-2 retries works
-well. A stopped daemon shows up as a refused connection.
-
-### 4. Point MCP clients at the daemon
-
-**Stdio clients keep the same shape.** Leave `command` pointing at the new
-`telegram-mcp` binary. The proxy ignores the Telegram env vars, so you can
-drop them or leave them:
+The main port listens on 127.0.0.1 only. For a monitor on another machine, such
+as Uptime Kuma, add a second listener to `config.json` and restart the daemon:
 
 ```json
-{
-  "mcpServers": {
-    "telegram": { "command": "/path/to/telegram-mcp" }
-  }
-}
+"health": { "host": "0.0.0.0", "port": 7790 }
 ```
 
-The proxy finds the daemon through `~/.telegram-mcp/config.json` and
-`~/.telegram-mcp/mcp-token`. To override, set `TELEGRAM_MCP_URL` and
-`TELEGRAM_MCP_TOKEN` (or `TELEGRAM_MCP_HOME`) in the client's `env`. If the
-daemon restarts, the proxy reconnects on the next call. If the daemon is down,
-tool calls return an error instead of hanging.
-
-**HTTP clients** that support Streamable HTTP can connect directly:
-
-```json
-{
-  "mcpServers": {
-    "telegram": {
-      "type": "http",
-      "url": "http://127.0.0.1:7787/mcp",
-      "headers": { "Authorization": "Bearer <contents of ~/.telegram-mcp/mcp-token>" }
-    }
-  }
-}
-```
-
-For Claude Code:
-`claude mcp add --transport http telegram http://127.0.0.1:7787/mcp --header "Authorization: Bearer $(cat ~/.telegram-mcp/mcp-token)"`
-
-> **Important:** only telegram-mcp versions that have the lock respect it.
-> Before you start the daemon, update or stop every MCP client that still runs
-> an *old* telegram-mcp binary with your session. Otherwise two processes
-> share the session.
+It serves `/health` and nothing else. `0.0.0.0` means all network interfaces;
+give one address of this machine to limit it. Then have the monitor poll
+`http://<this machine>:7790/health` and expect status 200. A stopped daemon
+shows up as a refused connection. If the macOS firewall is on, allow incoming
+connections for `bun` or `telegram-mcp`.
 
 ## Configuration reference
 
+`~/.telegram-mcp/config.json`, with defaults. Only `telegram` is required.
+
 ```jsonc
 {
-  "telegram": { "apiId": 0, "apiHash": "", "storagePath": "" },   // required
+  "telegram": { "apiId": 123456, "apiHash": "…", "storagePath": "session" },
   "mcp": {
-    "host": "127.0.0.1",          // listen address
+    "host": "127.0.0.1",
     "port": 7787,
     "token": "…",                 // optional; default: read or create tokenFile
-    "tokenFile": "mcp-token"      // default ~/.telegram-mcp/mcp-token
+    "tokenFile": "~/.telegram-mcp/mcp-token"
   },
-  "health": { "host": "192.168.1.20", "port": 7790 },  // optional LAN listener for /health only; off if absent
-  "dataDir": "~/.telegram-mcp",   // where forwarder.sqlite lives
+  "health": { "host": "0.0.0.0", "port": 7790 },  // no default; off if absent
+  "dataDir": "~/.telegram-mcp",   // forwarder.sqlite: queue and dedupe log
   "logFile": "~/.telegram-mcp/logs/daemon.log",
   "catchUp": {
-    "enabled": true,              // mtcute catch-up of updates missed while down
-    "historyChats": [],           // chats whose history is also read on start
-    "includeRouteChats": true,    // ...plus every chat named in a route's "chats"
+    "enabled": true,              // deliver messages missed while down
+    "historyChats": [],           // chats to watch without naming them in a route
+    "includeRouteChats": true,    // also catch up on chats named in routes
     "maxMessagesPerChat": 500
   },
-  "watch": {                      // chats named in routes and historyChats, see "Which messages arrive"
-    "pollIntervalMs": 60000,      // how often each chat's history is checked (min 10000)
-    "maxOpenChats": 5             // channels/supergroups followed more closely (0-10)
+  "watch": {
+    "pollIntervalMs": 60000,      // min 10000
+    "maxOpenChats": 5             // 0-10; 10 is Telegram's limit
   },
   "delivery": {
-    "timeoutMs": 15000,           // per webhook request
+    "timeoutMs": 15000,
     "maxAttempts": 0,             // 0 = retry forever
-    "baseDelayMs": 2000,          // backoff: base * 2^(attempt-1), ±20% jitter
-    "maxDelayMs": 1800000,        // backoff cap (30 min)
+    "baseDelayMs": 2000,          // doubles per attempt, ±20%
+    "maxDelayMs": 1800000,
     "concurrency": 4
   },
   "dedupe": { "retentionDays": 30 },
-  "routes": [ /* see below */ ]
-}
-```
-
-### Routes
-
-Each route has a `name`, a webhook `url` and `filters`. It can also have a
-`secret` (HMAC signing), `headers`, and `enabled` (default `true`). Every new
-message is checked against every route. **A message that matches several
-routes is delivered to each of them.**
-
-All filters are optional. Every filter you set must match. Inside one list,
-any entry may match.
-
-| Filter | Meaning |
-| --- | --- |
-| `chats` / `excludeChats` | chat ids (marked: `-100…` for channels and supergroups) or usernames (`@name` or `name`, case-insensitive) |
-| `chatTypes` | any of `private`, `bot`, `group`, `supergroup`, `channel`, `gigagroup`, `monoforum` |
-| `senders` / `excludeSenders` | sender user or chat ids, or usernames |
-| `keywords` | case-insensitive substrings; any one matches |
-| `regex` | a regular expression or a list of them, with flags from `regexFlags` (default `"i"`). `keywords` and `regex` form one condition: a keyword **or** a regex must match |
-| `excludeKeywords` | drop messages that contain any of these |
-| `outgoing` | your own messages: `"exclude"` (default), `"include"` or `"only"` |
-| `hasMedia` | `true`: only messages with media; `false`: only messages without |
-| `includeService` | include service messages (joins, pins…); default `false` |
-
-An empty `filters` object matches every incoming message the daemon receives.
-That is not every message in your account: see
-[Which messages arrive](#which-messages-arrive).
-
-Example: alerts from two ops chats go to one webhook, and all direct messages
-(including the ones you send) go to another:
-
-```json
-{
-  "telegram": { "apiId": 123456, "apiHash": "…", "storagePath": "/Users/you/telegram-mcp/bot-data/session" },
   "routes": [
     {
-      "name": "ops-alerts",
-      "url": "https://hooks.example.com/telegram/ops",
-      "secret": "change-me-ops",
-      "filters": {
-        "chats": ["@ops_team", -1001234567890],
-        "regex": ["\\b(alert|down|incident)\\b"]
-      }
-    },
-    {
-      "name": "direct-messages",
-      "url": "https://n8n.example.com/webhook/telegram-dm",
-      "headers": { "Authorization": "Bearer n8n-token" },
-      "filters": {
-        "chatTypes": ["private"],
-        "excludeSenders": ["@SpamBot"],
-        "outgoing": "include"
-      }
+      "name": "ops",
+      "url": "https://hooks.example.com/telegram",
+      "enabled": true,
+      "secret": "…",              // optional
+      "headers": {},              // optional
+      "filters": { "chats": [-1001234567890] }
     }
   ]
 }
 ```
 
-A complete file is in [`examples/config.example.json`](examples/config.example.json).
+The daemon reloads `routes`, `watch`, `delivery`, `dedupe` and `catchUp` when
+the file changes or on `SIGHUP`. If the file is invalid, it logs the error and
+keeps the previous settings. Other changes need a restart.
 
-**Reloading.** The daemon reloads `routes`, `watch`, `delivery`, `dedupe` and
-`catchUp` when the config file changes, or on `kill -HUP <pid>`. It rejects an invalid
-file, keeps the previous config and logs the error. Changes to `telegram`,
-`mcp`, `health`, `dataDir` or `logFile` need a restart
-(`launchctl kickstart -k gui/$(id -u)/app.telegram-mcp.daemon`).
+Environment variables:
 
-### Managing routes from the command line
+- `TELEGRAM_MCP_HOME`: home directory instead of `~/.telegram-mcp`.
+- `TELEGRAM_MCP_CONFIG` (or `--config`): another config file.
+- `API_ID`, `API_HASH`, `TELEGRAM_STORAGE_PATH`: used if missing in the config.
+- `TELEGRAM_MCP_URL`, `TELEGRAM_MCP_TOKEN`: the daemon the stdio proxy and
+  `webhook` commands talk to. The daemon also takes its token from
+  `TELEGRAM_MCP_TOKEN` if `mcp.token` is not set.
 
-Instead of editing `config.json` by hand:
+## MCP tools
 
-```bash
-telegram-mcp webhook add --name ops --url https://hooks.example.com/ops \
-  --chat @ops_team --chat -1001234567890 --keyword alert --regex '\bdown\b'
-telegram-mcp webhook list
-telegram-mcp webhook test ops        # sends a sample payload to the URL
-telegram-mcp webhook disable ops
-telegram-mcp webhook enable ops
-telegram-mcp webhook remove ops
-telegram-mcp webhook --help          # every filter has a flag
-```
+`chatId` is a chat or user id, or a username. Parameters marked * are required.
 
-From source, use `bun src/main.ts webhook ...`.
+| Tool | What it does | Parameters |
+| --- | --- | --- |
+| `messages_sendText` | Send a text message | `chatId`*, `text`*, `replyToMessageId` |
+| `messages_getHistory` | Read a chat's messages | `chatId`*, `limit` (100, max 100), `offsetId`, `includeMedia` (false; saves media to temp files) |
+| `messages_search` | Search one chat or all | `query`*, `chatId`, `limit` (50), `offsetId` (only with `chatId`) |
+| `messages_getRecent` | Recent messages across chats | `limit` (10 chats), `messagesPerChat` (10), `archived` (true) |
+| `dialogs_list` | List chats | `limit` (50), `archived` (true), `filter` (`onlyUsers`, `onlyGroups`, `onlyChannels`) |
+| `dialogs_getInfo` | Details of one chat | `chatId`*, `archived` (true) |
+| `call_request` | Ring a user's phone, then hang up | `chatId`*, `video` (false), `ringDurationSeconds` (15, max 60) |
+| `status_getCurrent` | Current emoji status | `peerId` (`self`) |
+| `status_setEmoji` | Set or clear an emoji status | `peerId` (`self`), `emojiId` (required unless `clear`), `isCollectible` (false), `until` (ISO 8601 or unix time), `clear` (false) |
+| `status_listAvailable` | Default emoji-status ids | `scope` (`self` or `channel`), `limit` (100) |
+| `status_listCollectibles` | Owned collectibles usable as status | `owner` (`self`), `limit` (100) |
 
-- `add` checks everything before saving. If the daemon is running, it also looks
-  up each `--chat` and `--exclude-chat` and prints the titles; if one is not
-  found, nothing is saved (`--no-check` overrides this).
-- The running daemon loads the change at once, and the command says whether it
-  did. If no daemon is running, the change applies on the next start.
-- A new route's chats are watched from that moment. Older messages are not sent.
-- `config.json` stays the only place routes are stored. It is replaced
-  atomically with mode 600, other settings in it are kept, and simultaneous
-  commands wait for each other (`config.json.lock` is used for that).
-- To change a route, remove it and add it again. Removing a route also gives up
-  its undelivered messages; `disable` does not.
+## Troubleshooting
 
-To keep secrets out of your shell history, read them from a file or stdin:
-
-```bash
-pbpaste | telegram-mcp webhook add --name ops --url https://hooks.example.com/ops --secret-file -
-telegram-mcp webhook add --name n8n --url https://n8n.example.com/webhook/x --header-file ./headers.txt
-```
-
-`list` hides secrets, header values, and passwords and query values in URLs. It
-does show URL paths, which are themselves secret for some services (Slack,
-Discord).
-
-These commands are not available as MCP tools, on purpose. An agent that reads
-Telegram messages could be talked into forwarding your chats to someone else's
-URL.
-
-### Webhook payload
-
-`POST <route url>` with `Content-Type: application/json`:
-
-```json
-{
-  "event": "message.new",
-  "deliveryId": "7d0c…",
-  "route": "ops-alerts",
-  "source": "update",
-  "message": {
-    "key": "-1001234567890:4711",
-    "id": 4711,
-    "date": "2026-12-13T08:00:00.000Z",
-    "editDate": null,
-    "text": "ALERT: db down",
-    "isOutgoing": false,
-    "isService": false,
-    "chat": { "id": -1001234567890, "type": "supergroup", "title": "Ops", "username": "ops_team" },
-    "sender": { "id": 42, "type": "user", "displayName": "Alice", "username": "alice", "isBot": false },
-    "replyTo": { "messageId": 4700, "threadId": 12, "isForumTopic": true, "quoteText": null },
-    "threadId": 12,
-    "isForwarded": false,
-    "groupedId": null,
-    "media": { "type": "photo", "width": 1280, "height": 720 },
-    "link": "https://t.me/ops_team/4711"
-  }
-}
-```
-
-`source` is `update` (live, or replayed by mtcute catch-up) or `history` (found
-by reading the chat's history, while running or after downtime). `media` is `null` or a summary: `type` plus
-fields such as `fileName`, `mimeType`, `fileSize`, `duration`, `width`,
-`height` and `emoji`. Media files themselves are not sent.
-
-`telegram-mcp webhook test` sends the same structure with `"event": "webhook.test"`,
-`"test": true` and a made-up message.
-
-Headers:
-
-- `X-Telegram-MCP-Delivery`: the same on every retry; use it to make your
-  handler idempotent.
-- `X-Telegram-MCP-Route` (percent-encoded if the name is not plain ASCII),
-  `X-Telegram-MCP-Attempt`.
-- `X-Telegram-MCP-Timestamp`: unix seconds.
-- The route's own `headers`.
-- When `secret` is set:
-  `X-Telegram-MCP-Signature: sha256=<hex HMAC-SHA256(secret, "<timestamp>.<raw body>")>`
-
-Verifying in Node:
-
-```js
-const expected = 'sha256=' + crypto.createHmac('sha256', secret)
-  .update(`${req.headers['x-telegram-mcp-timestamp']}.${rawBody}`).digest('hex');
-const ok = crypto.timingSafeEqual(Buffer.from(expected), Buffer.from(req.headers['x-telegram-mcp-signature']));
-```
-
-### Delivery guarantees
-
-- Any 2xx response is success. Anything else, a timeout or a connection error
-  is retried with exponential backoff. `Retry-After` is honoured.
-- The queue is stored in `forwarder.sqlite`, so pending deliveries survive
-  webhook outages and daemon restarts. Delivery is at-least-once.
-- With `maxAttempts > 0`, a delivery that keeps failing is marked `dead`. It
-  stays in the database and is counted in `/status`. Deliveries for a route
-  that was removed from the config are also marked `dead`.
-- Messages are deduplicated by `chatId:msgId` across live updates, catch-up
-  and history reads.
-
-### Which messages arrive
-
-Telegram does not push every message to every session. For some channels and
-supergroups it [may send fewer updates or none](https://core.telegram.org/api/updates#subscribing-to-updates-of-channelssupergroups),
-even if you are a member, and it does not say so. The daemon therefore watches
-the chats it knows you care about.
-
-**Chats named in an enabled route's `chats` filter or in
-`catchUp.historyChats`** are watched actively:
-
-- The first `watch.maxOpenChats` channels and supergroups are kept "open", like
-  a chat on screen in a Telegram app. Their messages usually arrive within
-  seconds. Telegram allows at most 10 of these.
-- The history of every watched chat is also checked every
-  `watch.pollIntervalMs`, so a message that was never pushed arrives at the next
-  check, normally within about a minute. Checks run one chat at a time with a
-  2-second pause, so with more than about 30 chats a round takes longer than a
-  minute. If Telegram answers with a flood wait, checks pause for that long.
-- After a restart, reading continues where it stopped, so messages sent while
-  the daemon was down are delivered (unless `catchUp.enabled` is `false`).
-- A chat you add to the config is watched from that moment; older messages are
-  not delivered. A chat you remove is released.
-
-Limits: one check reads at most `catchUp.maxMessagesPerChat` messages; if more
-arrived since the last one, the oldest are skipped and a warning is logged.
-Messages deleted before a check are not seen. The account must be able to read
-the chat.
-
-**Routes that name no chats** (for example only `chatTypes` or `keywords`, or no
-filters at all) see whatever Telegram pushes, plus the chats watched because
-of other settings:
-
-- Private chats and basic groups: reliable in practice. Telegram numbers their
-  updates in one sequence, so mtcute notices gaps and fills them, also after
-  downtime.
-- Channels and supergroups: **not guaranteed.** If Telegram sends nothing for
-  one, the daemon cannot know that a message is missing, and restarting does not
-  reliably recover it. If such a chat matters, name it in `chats` or add it to
-  `catchUp.historyChats`; messages found that way are checked against every
-  route.
-
-Messages sent through this daemon's own MCP tools are not announced as updates
-either, so a route with `outgoing: "include"` sees them only in watched chats.
-
-## Tools
-
-### Message Tools
-
-- `messages_sendText` - Send a text message to a chat
-  - `chatId` (required): Chat/User ID or username
-  - `text` (required): Message text to send
-  - `replyToMessageId`: Optional message ID to reply to
-
-- `messages_getHistory` - Get message history from a chat
-  - `chatId` (required): Chat/User ID or username
-  - `limit`: Number of messages (default: 100, max: 100)
-  - `offsetId`: Message ID for pagination
-
-- `messages_search` - Search for messages
-  - `query` (required): Search query
-  - `chatId`: Specific chat to search in (optional)
-  - `limit`: Number of results (default: 50)
-
-- `messages_getRecent` - Get recent messages from all chats
-  - `limit`: Number of chats (default: 10)
-  - `messagesPerChat`: Messages per chat (default: 10)
-
-### Interactive Tools
-
-- `wait_for_reply` - Wait for the next message in a chat
-  - `chatId` (required): Chat/User ID or username to wait for a message from
-  - `timeoutSeconds`: Timeout in seconds (default: 60, max: 300)
-
-### Status Tools
-
-- `status_getCurrent` - Get the current emoji status for a peer
-  - `peerId`: Target peer, defaults to `self`
-
-- `status_setEmoji` - Set or clear an emoji status
-  - `peerId`: Target peer, defaults to `self`
-  - `emojiId`: Custom emoji document ID, required unless `clear=true`
-  - `isCollectible`: Set `true` when `emojiId` is a collectible ID
-  - `until`: Optional ISO-8601 timestamp or Unix timestamp string
-  - `clear`: Clear the current status instead of setting one
-
-- `status_listAvailable` - List available default emoji-status IDs
-  - `scope`: `self` or `channel` (default: `self`)
-  - `limit`: Maximum IDs to return (default: 100)
-
-- `status_listCollectibles` - List owned collectible IDs usable as self emoji statuses
-  - `owner`: Peer to inspect, defaults to `self`
-  - `limit`: Maximum collectibles to return (default: 100)
-
-### Dialog Tools
-
-- `dialogs_list` - List all dialogs
-  - `limit`: Maximum dialogs (default: 50)
-  - `filter`: Filter options (onlyUsers, onlyGroups, onlyChannels)
-
-- `dialogs_getInfo` - Get detailed dialog information
-  - `chatId` (required): Chat/User ID or username
+**The daemon hangs at startup without any log output.** Seen on a Mac whose home
+directory is on an external volume, with `bun` started by launchd or pm2; the
+cause was not confirmed. Look for an unanswered permission dialog on the screen,
+and check System Settings → Privacy & Security → Files and Folders (Removable
+Volumes) or Full Disk Access for `bun` or `telegram-mcp` and for the program
+that starts it.
 
 ## Development
 
 ```bash
 bun install
-bun test               # filters, dedupe, retry queue, lock, HTTP MCP, stdio proxy
+bun test
 bun run tsc --noEmit
 bun run daemon         # run the daemon from source
 ```

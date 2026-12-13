@@ -71,7 +71,7 @@ export function startHttpServer(opts: HttpServerOptions) {
   const httpServer = Bun.serve({
     hostname: opts.host,
     port: opts.port,
-    // wait_for_reply can hold a request open for up to 5 minutes.
+    // Tool calls such as call_request or a media download can hold a request open for minutes.
     idleTimeout: 0,
     async fetch(req) {
       const url = new URL(req.url);
