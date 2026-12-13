@@ -79,6 +79,8 @@ export interface DaemonConfig {
     port: number;
     token: string;
   };
+  /** Extra listener that serves only /health, without a token. Null = off. */
+  health: { host: string; port: number } | null;
   dataDir: string;
   logFile: string;
   catchUp: {
@@ -209,6 +211,16 @@ export function loadDaemonConfig(configPath = getConfigPath(), opts: { createTok
   }
   if (!token) throw new ConfigError('no MCP token configured (mcp.token, mcp.tokenFile or TELEGRAM_MCP_TOKEN)');
 
+  let health: DaemonConfig['health'] = null;
+  if (raw.health !== undefined && raw.health !== null) {
+    if (!isObject(raw.health)) throw new ConfigError('health must be an object');
+    const healthHost = optString(raw.health.host, 'health.host');
+    const healthPort = optNumber(raw.health.port, 'health.port');
+    if (!healthHost || !healthPort) throw new ConfigError('health needs both host and port');
+    if (!Number.isInteger(healthPort) || healthPort > 65535) throw new ConfigError('health.port is not a valid port');
+    health = { host: healthHost, port: healthPort };
+  }
+
   const catchUp = isObject(raw.catchUp) ? raw.catchUp : {};
   const watch = isObject(raw.watch) ? raw.watch : {};
   const pollIntervalMs = optNumber(watch.pollIntervalMs, 'watch.pollIntervalMs') ?? 60_000;
@@ -225,6 +237,7 @@ export function loadDaemonConfig(configPath = getConfigPath(), opts: { createTok
     configPath,
     telegram: { apiId, apiHash, storagePath: resolvePath(storageRaw) },
     mcp: { host, port, token },
+    health,
     dataDir: resolvePath(optString(raw.dataDir, 'dataDir') ?? home),
     logFile: resolvePath(optString(raw.logFile, 'logFile') ?? path.join(home, 'logs', 'daemon.log')),
     catchUp: {

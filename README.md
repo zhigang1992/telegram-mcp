@@ -13,6 +13,7 @@ A Model Context Protocol (MCP) server for interacting with Telegram using mtcute
 - Set and inspect emoji-status IDs for accounts and channels
 - Runs as one local daemon (sole owner of the session) with an HTTP MCP endpoint and a stdio proxy
 - Forwards new messages to webhooks through configurable routes, with signing, retries and catch-up
+- Manages routes from the command line and offers a health check for uptime monitors
 
 ## Installation
 
@@ -209,6 +210,38 @@ curl -s -H "Authorization: Bearer $(cat ~/.telegram-mcp/mcp-token)" http://127.0
 `/status` shows the logged-in user, open MCP sessions, routes, watched chats
 (`open`, `polling` or `starting`) and queue counts (`pending`, `dead`).
 
+`/health` answers `200 {"ok":true}` while the Telegram connection is usable, and
+`503 {"ok":false,"reason":"..."}` otherwise:
+
+| `reason` | Meaning |
+| --- | --- |
+| `disconnected` | no connection for over a minute; shorter reconnects are ignored |
+| `no_response` | Telegram did not answer two checks in a row |
+| `unauthorized` | the session was logged out; stop the daemon and run `telegram-mcp login` |
+
+The daemon checks the connection itself about once a minute. Requests to
+`/health` only read the last result, so you can poll as often as you like.
+
+#### Monitoring from another machine (Uptime Kuma)
+
+The main port listens on 127.0.0.1 only. To let a monitor on your network poll
+the daemon, add a second listener to `config.json` and restart the daemon:
+
+```json
+"health": { "host": "192.168.1.20", "port": 7790 }
+```
+
+`host` is this Mac's address on that network; give it a fixed one in your
+router, or use `0.0.0.0` for all interfaces. This listener serves only
+`/health`, without a token. It exposes no account, chats, routes or URLs, and
+neither `/mcp` nor `/status`. If the address is not available yet, for example
+before Wi-Fi is up, the daemon keeps retrying. If the macOS firewall is on,
+allow incoming connections for `bun` or `telegram-mcp`.
+
+In Uptime Kuma, add an **HTTP(s)** monitor for `http://192.168.1.20:7790/health`
+with accepted status codes 200-299. An interval of 60 s with 1-2 retries works
+well. A stopped daemon shows up as a refused connection.
+
 ### 4. Point MCP clients at the daemon
 
 **Stdio clients keep the same shape.** Leave `command` pointing at the new
@@ -262,6 +295,7 @@ For Claude Code:
     "token": "…",                 // optional; default: read or create tokenFile
     "tokenFile": "mcp-token"      // default ~/.telegram-mcp/mcp-token
   },
+  "health": { "host": "192.168.1.20", "port": 7790 },  // optional LAN listener for /health only; off if absent
   "dataDir": "~/.telegram-mcp",   // where forwarder.sqlite lives
   "logFile": "~/.telegram-mcp/logs/daemon.log",
   "catchUp": {
@@ -347,8 +381,52 @@ A complete file is in [`examples/config.example.json`](examples/config.example.j
 **Reloading.** The daemon reloads `routes`, `watch`, `delivery`, `dedupe` and
 `catchUp` when the config file changes, or on `kill -HUP <pid>`. It rejects an invalid
 file, keeps the previous config and logs the error. Changes to `telegram`,
-`mcp`, `dataDir` or `logFile` need a restart
+`mcp`, `health`, `dataDir` or `logFile` need a restart
 (`launchctl kickstart -k gui/$(id -u)/app.telegram-mcp.daemon`).
+
+### Managing routes from the command line
+
+Instead of editing `config.json` by hand:
+
+```bash
+telegram-mcp webhook add --name ops --url https://hooks.example.com/ops \
+  --chat @ops_team --chat -1001234567890 --keyword alert --regex '\bdown\b'
+telegram-mcp webhook list
+telegram-mcp webhook test ops        # sends a sample payload to the URL
+telegram-mcp webhook disable ops
+telegram-mcp webhook enable ops
+telegram-mcp webhook remove ops
+telegram-mcp webhook --help          # every filter has a flag
+```
+
+From source, use `bun src/main.ts webhook ...`.
+
+- `add` checks everything before saving. If the daemon is running, it also looks
+  up each `--chat` and `--exclude-chat` and prints the titles; if one is not
+  found, nothing is saved (`--no-check` overrides this).
+- The running daemon loads the change at once, and the command says whether it
+  did. If no daemon is running, the change applies on the next start.
+- A new route's chats are watched from that moment. Older messages are not sent.
+- `config.json` stays the only place routes are stored. It is replaced
+  atomically with mode 600, other settings in it are kept, and simultaneous
+  commands wait for each other (`config.json.lock` is used for that).
+- To change a route, remove it and add it again. Removing a route also gives up
+  its undelivered messages; `disable` does not.
+
+To keep secrets out of your shell history, read them from a file or stdin:
+
+```bash
+pbpaste | telegram-mcp webhook add --name ops --url https://hooks.example.com/ops --secret-file -
+telegram-mcp webhook add --name n8n --url https://n8n.example.com/webhook/x --header-file ./headers.txt
+```
+
+`list` hides secrets, header values, and passwords and query values in URLs. It
+does show URL paths, which are themselves secret for some services (Slack,
+Discord).
+
+These commands are not available as MCP tools, on purpose. An agent that reads
+Telegram messages could be talked into forwarding your chats to someone else's
+URL.
 
 ### Webhook payload
 
@@ -385,11 +463,15 @@ by reading the chat's history, while running or after downtime). `media` is `nul
 fields such as `fileName`, `mimeType`, `fileSize`, `duration`, `width`,
 `height` and `emoji`. Media files themselves are not sent.
 
+`telegram-mcp webhook test` sends the same structure with `"event": "webhook.test"`,
+`"test": true` and a made-up message.
+
 Headers:
 
 - `X-Telegram-MCP-Delivery`: the same on every retry; use it to make your
   handler idempotent.
-- `X-Telegram-MCP-Route`, `X-Telegram-MCP-Attempt`.
+- `X-Telegram-MCP-Route` (percent-encoded if the name is not plain ASCII),
+  `X-Telegram-MCP-Attempt`.
 - `X-Telegram-MCP-Timestamp`: unix seconds.
 - The route's own `headers`.
 - When `secret` is set:

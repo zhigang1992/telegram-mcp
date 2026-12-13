@@ -18,7 +18,16 @@ function fakeServer(tag: string) {
 }
 
 const start = (port: number, tag: string) =>
-  startHttpServer({ host: '127.0.0.1', port, token: 'tok', createServer: fakeServer(tag), status: () => ({}), log: () => {} });
+  startHttpServer({
+    host: '127.0.0.1',
+    port,
+    token: 'tok',
+    createServer: fakeServer(tag),
+    status: () => ({}),
+    health: () => ({ ok: true }),
+    admin: { reload: () => ({}), resolveChats: async () => [] },
+    log: () => {},
+  });
 
 describe('stdio proxy', () => {
   test('forwards to the daemon and reconnects after a daemon restart', async () => {

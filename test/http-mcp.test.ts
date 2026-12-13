@@ -3,7 +3,9 @@ import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
 import { Server } from '@modelcontextprotocol/sdk/server/index.js';
 import { CallToolRequestSchema, ListToolsRequestSchema } from '@modelcontextprotocol/sdk/types.js';
+import type { HealthStatus } from '../src/health.js';
 import { startHttpServer } from '../src/server/http-server.js';
+import { registerTools } from '../src/tools/index.js';
 
 function fakeServer() {
   const s = new Server({ name: 'fake', version: '0' }, { capabilities: { tools: {} } });
@@ -16,12 +18,15 @@ function fakeServer() {
   return s;
 }
 
+let healthNow: HealthStatus = { ok: true };
 const http = startHttpServer({
   host: '127.0.0.1',
   port: 0,
   token: 'secret-token',
   createServer: fakeServer,
   status: () => ({ ok: true }),
+  health: () => healthNow,
+  admin: { reload: () => ({ ok: true }), resolveChats: async (refs) => refs },
   log: () => {},
 });
 afterAll(() => http.stop());
@@ -42,6 +47,25 @@ describe('daemon MCP HTTP endpoint', () => {
     expect((res.content as any)[0].text).toBe('{"a":1}');
     expect(http.sessionCount()).toBe(1);
     await c.close();
+  });
+
+  test('/health needs no token and reports an outage as 503', async () => {
+    const url = http.url.replace('/mcp', '/health');
+    expect((await fetch(url)).status).toBe(200);
+    healthNow = { ok: false, reason: 'disconnected' };
+    const res = await fetch(url);
+    expect(res.status).toBe(503);
+    expect(await res.json()).toEqual({ ok: false, reason: 'disconnected' });
+    healthNow = { ok: true };
+  });
+
+  test('admin endpoints need the token; routes cannot be changed through them', async () => {
+    for (const p of ['/admin/reload', '/admin/resolve']) {
+      expect((await fetch(http.url.replace('/mcp', p), { method: 'POST' })).status).toBe(401);
+    }
+    const headers = { Authorization: 'Bearer secret-token' };
+    expect((await fetch(http.url.replace('/mcp', '/admin/webhook'), { method: 'POST', headers })).status).toBe(404);
+    expect(registerTools().filter((t) => /webhook|route/i.test(t.name))).toEqual([]);
   });
 
   test('rejects a wrong token', async () => {

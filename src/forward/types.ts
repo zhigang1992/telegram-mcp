@@ -53,7 +53,9 @@ export interface MediaSummary {
 export type MessageSource = 'update' | 'history';
 
 export interface WebhookBody {
-  event: 'message.new';
+  /** `webhook.test` for `telegram-mcp webhook test`, which also sets `test: true`. */
+  event: 'message.new' | 'webhook.test';
+  test?: true;
   deliveryId: string;
   route: string;
   source: MessageSource;

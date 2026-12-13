@@ -1,6 +1,7 @@
 import { WebStandardStreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/webStandardStreamableHttp.js';
 import type { Server } from '@modelcontextprotocol/sdk/server/index.js';
 import { randomUUID, timingSafeEqual } from 'node:crypto';
+import { healthResponse, type HealthStatus } from '../health.js';
 import type { LogFn } from '../logger.js';
 
 interface Session {
@@ -15,6 +16,16 @@ export interface HttpServerOptions {
   token: string;
   createServer: () => Server;
   status: () => unknown;
+  health: () => HealthStatus;
+  /**
+   * Used by the `webhook` commands. There is deliberately no way to add or
+   * change routes here or through MCP: that takes write access to the config
+   * file, so an agent misled by a Telegram message cannot do it with a tool.
+   */
+  admin: {
+    reload: () => unknown;
+    resolveChats: (refs: string[]) => Promise<unknown>;
+  };
   log: LogFn;
   /** Sessions idle longer than this are closed. Clients reconnect transparently. */
   sessionIdleMs?: number;
@@ -65,13 +76,21 @@ export function startHttpServer(opts: HttpServerOptions) {
     async fetch(req) {
       const url = new URL(req.url);
       if (url.pathname === '/health') {
-        return Response.json({ ok: true });
+        return healthResponse(opts.health());
       }
       if (!tokenMatches(opts.token, req.headers.get('authorization'))) {
         return jsonRpcError(401, -32001, 'Unauthorized');
       }
       if (url.pathname === '/status') {
         return Response.json(opts.status());
+      }
+      if (url.pathname === '/admin/reload' && req.method === 'POST') {
+        return Response.json(opts.admin.reload());
+      }
+      if (url.pathname === '/admin/resolve' && req.method === 'POST') {
+        const body: any = await req.json().catch(() => null);
+        if (!Array.isArray(body?.chats)) return Response.json({ error: 'chats must be an array' }, { status: 400 });
+        return Response.json({ chats: await opts.admin.resolveChats(body.chats.map(String)) });
       }
       if (url.pathname !== '/mcp') {
         return new Response('Not found', { status: 404 });
