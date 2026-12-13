@@ -10,6 +10,8 @@ Commands:
                      to webhooks.
   login              Interactive Telegram login (creates the session file).
                      Refuses to run while the daemon holds the session.
+  webhook            Add, list, remove, enable, disable and test webhook routes.
+                     See "telegram-mcp webhook --help".
   help               Show this help.
 
 Options:
@@ -24,13 +26,17 @@ function parseArgs(argv: string[]) {
     if (a === '--config') config = argv[++i];
     else if (a.startsWith('--config=')) config = a.slice('--config='.length);
     else if (a === '-h' || a === '--help') command = 'help';
-    else if (!command) command = a;
+    else if (!command) {
+      command = a;
+      // Has its own options.
+      if (a === 'webhook') return { command, config, rest: argv.slice(i + 1) };
+    }
   }
-  return { command: command ?? 'stdio', config };
+  return { command: command ?? 'stdio', config, rest: [] };
 }
 
 async function main() {
-  const { command, config } = parseArgs(process.argv.slice(2));
+  const { command, config, rest } = parseArgs(process.argv.slice(2));
   switch (command) {
     case 'stdio': {
       const { runStdioProxy } = await import('./stdio-proxy.js');
@@ -43,6 +49,11 @@ async function main() {
     case 'login': {
       const { runLogin } = await import('./login.js');
       return runLogin(config);
+    }
+    case 'webhook': {
+      const { runWebhookCli } = await import('./webhook-cli.js');
+      process.exitCode = await runWebhookCli(rest, config);
+      return;
     }
     case 'help':
       process.stderr.write(USAGE);

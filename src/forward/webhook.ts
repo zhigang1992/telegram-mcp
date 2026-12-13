@@ -22,9 +22,14 @@ export class WebhookError extends Error {
   }
 }
 
-export function buildRequest(job: DeliveryJob, route: CompiledRoute, now = Date.now()) {
+/** Header values must be Latin-1; anything beyond ASCII (say, a Chinese route name) is percent-encoded. */
+function headerValue(v: string): string {
+  return /^[\x20-\x7e]*$/.test(v) ? v : encodeURIComponent(v);
+}
+
+export function buildRequest(job: DeliveryJob, route: CompiledRoute, now = Date.now(), opts: { test?: boolean } = {}) {
   const body: WebhookBody = {
-    event: 'message.new',
+    ...(opts.test ? { event: 'webhook.test' as const, test: true as const } : { event: 'message.new' as const }),
     deliveryId: job.uid,
     route: job.route,
     source: job.source,
@@ -37,7 +42,7 @@ export function buildRequest(job: DeliveryJob, route: CompiledRoute, now = Date.
     'Content-Type': 'application/json',
     'User-Agent': 'telegram-mcp-forwarder',
     'X-Telegram-MCP-Delivery': job.uid,
-    'X-Telegram-MCP-Route': job.route,
+    'X-Telegram-MCP-Route': headerValue(job.route),
     'X-Telegram-MCP-Attempt': String(job.attempts + 1),
     [TIMESTAMP_HEADER]: timestamp,
   };
@@ -45,8 +50,13 @@ export function buildRequest(job: DeliveryJob, route: CompiledRoute, now = Date.
   return { body: raw, headers };
 }
 
-export async function sendWebhook(job: DeliveryJob, route: CompiledRoute, timeoutMs: number): Promise<void> {
-  const { body, headers } = buildRequest(job, route);
+export async function sendWebhook(
+  job: DeliveryJob,
+  route: CompiledRoute,
+  timeoutMs: number,
+  opts: { test?: boolean } = {},
+): Promise<void> {
+  const { body, headers } = buildRequest(job, route, Date.now(), opts);
   let res: Response;
   try {
     res = await fetch(route.url, {
