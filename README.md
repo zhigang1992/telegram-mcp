@@ -295,7 +295,7 @@ For Claude Code:
     "token": "…",                 // optional; default: read or create tokenFile
     "tokenFile": "mcp-token"      // default ~/.telegram-mcp/mcp-token
   },
-  "health": { "host": "", "port": 0 },  // optional LAN listener for /health only; off if absent
+  "health": { "host": "192.168.1.20", "port": 7790 },  // optional LAN listener for /health only; off if absent
   "dataDir": "~/.telegram-mcp",   // where forwarder.sqlite lives
   "logFile": "~/.telegram-mcp/logs/daemon.log",
   "catchUp": {
