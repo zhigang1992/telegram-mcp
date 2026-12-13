@@ -36,17 +36,28 @@ interface DeliveryRow {
  * Persistent state of the forwarder (SQLite, separate from the Telegram session):
  * - seen:        dedupe log of processed messages, keyed by "chatId:msgId"
  * - chat_cursor: highest message id processed per chat, for history catch-up
+ * - history_cursor: per watched chat, the id up to which history was read; unlike
+ *                chat_cursor, live updates do not move it, so it never skips a gap
  * - deliveries:  webhook retry queue; a row is deleted once delivered
  */
 export class ForwardStore {
   readonly db: Database;
+  /** The database predates history cursors (first start after an upgrade). */
+  readonly upgradedHistoryCursors: boolean;
 
   constructor(file: string) {
     if (file !== ':memory:') fs.mkdirSync(path.dirname(file), { recursive: true });
     this.db = new Database(file, { create: true });
     this.db.exec('PRAGMA journal_mode = WAL');
     this.db.exec('PRAGMA busy_timeout = 5000');
+    const hasTable = (name: string) =>
+      this.db.query(`SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?`).get(name) !== null;
+    this.upgradedHistoryCursors = hasTable('chat_cursor') && !hasTable('history_cursor');
     this.db.exec(`
+      CREATE TABLE IF NOT EXISTS history_cursor (
+        chat_id TEXT PRIMARY KEY,
+        last_msg_id INTEGER NOT NULL
+      );
       CREATE TABLE IF NOT EXISTS seen (
         key TEXT PRIMARY KEY,
         seen_at INTEGER NOT NULL
@@ -125,13 +136,28 @@ export class ForwardStore {
     return new Map(rows.map((r) => [r.chat_id, r.last_msg_id]));
   }
 
-  setCursor(chatId: number | string, msgId: number, now = Date.now()) {
+  getHistoryCursor(chatId: number): number | null {
+    const row = this.db.query('SELECT last_msg_id FROM history_cursor WHERE chat_id = ?').get(String(chatId)) as
+      | { last_msg_id: number }
+      | null;
+    return row ? row.last_msg_id : null;
+  }
+
+  setHistoryCursor(chatId: number, msgId: number) {
     this.db
-      .query(
-        `INSERT INTO chat_cursor (chat_id, last_msg_id, updated_at) VALUES (?, ?, ?)
-         ON CONFLICT(chat_id) DO UPDATE SET last_msg_id = MAX(last_msg_id, excluded.last_msg_id), updated_at = excluded.updated_at`,
-      )
-      .run(String(chatId), msgId, now);
+      .query('INSERT OR REPLACE INTO history_cursor (chat_id, last_msg_id) VALUES (?, ?)')
+      .run(String(chatId), msgId);
+  }
+
+  deleteHistoryCursor(chatId: number) {
+    this.db.query('DELETE FROM history_cursor WHERE chat_id = ?').run(String(chatId));
+  }
+
+  /** Delete the history cursors of all other chats. */
+  retainHistoryCursors(chatIds: number[]) {
+    this.db
+      .query('DELETE FROM history_cursor WHERE chat_id NOT IN (SELECT CAST(value AS TEXT) FROM json_each(?))')
+      .run(JSON.stringify(chatIds));
   }
 
   dueDeliveries(now: number, limit: number, excludeIds: Iterable<number> = []): DeliveryJob[] {

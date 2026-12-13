@@ -3,12 +3,12 @@ import { Dispatcher } from '@mtcute/dispatcher';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { ConfigError, type DaemonConfig, getConfigPath, loadDaemonConfig } from './config.js';
-import { backfillHistory } from './forward/backfill.js';
-import { type CompiledRoute, compileRoutes, routeChatRefs } from './forward/filters.js';
+import { type CompiledRoute, compileRoutes, watchTargets } from './forward/filters.js';
 import { Forwarder } from './forward/forwarder.js';
 import { normalizeMessage } from './forward/normalize.js';
 import { DeliveryQueue } from './forward/queue.js';
 import { ForwardStore } from './forward/store.js';
+import { ChatWatcher, telegramWatchClient } from './forward/watcher.js';
 import { sendWebhook } from './forward/webhook.js';
 import { acquireSessionLock, LockHeldError, lockPathFor } from './lock.js';
 import { createLogger } from './logger.js';
@@ -64,13 +64,23 @@ export async function runDaemon(configArg?: string) {
     log,
   });
   const forwarder = new Forwarder(store, queue, () => routes, log);
-  const cursorSnapshot = store.allCursors();
+  // Read before the client starts: mtcute's catch-up moves these past gaps it could not fill.
+  const initialCursors = store.upgradedHistoryCursors ? store.allCursors() : undefined;
 
   const client = new TelegramClient({
     apiId: config.telegram.apiId,
     apiHash: config.telegram.apiHash,
     storage: config.telegram.storagePath,
     updates: { catchUp: config.catchUp.enabled },
+  });
+
+  const watcher = new ChatWatcher({
+    client: telegramWatchClient(client, log),
+    store,
+    forwarder,
+    settings: () => ({ ...config.watch, maxMessagesPerChat: config.catchUp.maxMessagesPerChat }),
+    initialCursors,
+    log,
   });
 
   const dp = Dispatcher.for(client);
@@ -117,6 +127,7 @@ export async function runDaemon(configArg?: string) {
         user: { id: me.id, username: me.username },
         sessions: http?.sessionCount() ?? 0,
         routes: routes.map((r) => ({ name: r.name, enabled: r.enabled, url: r.url })),
+        watching: watcher.status(),
         queue: store.counts(),
       }),
     });
@@ -129,20 +140,8 @@ export async function runDaemon(configArg?: string) {
   const httpServer = http!;
   log('info', `MCP endpoint listening on ${httpServer.url}`);
 
-  if (config.catchUp.enabled) {
-    const chats = [...config.catchUp.historyChats, ...(config.catchUp.includeRouteChats ? routeChatRefs(config.routes) : [])];
-    if (chats.length > 0) {
-      void backfillHistory({
-        client,
-        store,
-        forwarder,
-        chats,
-        cursorSnapshot,
-        maxMessagesPerChat: config.catchUp.maxMessagesPerChat,
-        log,
-      });
-    }
-  }
+  watcher.update(watchTargets(config));
+  watcher.start();
 
   // Prune the dedupe log once a day.
   const prune = () => {
@@ -166,9 +165,11 @@ export async function runDaemon(configArg?: string) {
       ) {
         log('warn', 'telegram/mcp/dataDir settings changed; restart the daemon to apply them');
       }
-      config = { ...config, routes: next.routes, delivery: next.delivery, dedupe: next.dedupe, catchUp: next.catchUp };
+      config = { ...config, routes: next.routes, delivery: next.delivery, dedupe: next.dedupe, catchUp: next.catchUp, watch: next.watch };
       routes = compileRoutes(next.routes);
       routeMap = routeByName();
+      // Chats added now start from now; only a restart resumes.
+      watcher.update(watchTargets(config).map((t) => ({ ...t, resume: false })));
       log('info', `config reloaded (${why}): ${routes.length} route(s): ${routes.map((r) => r.name).join(', ') || '-'}`);
       queue.kick();
     } catch (e: any) {
@@ -194,6 +195,7 @@ export async function runDaemon(configArg?: string) {
     shuttingDown = true;
     log('info', `${signal} received, shutting down`);
     clearInterval(pruneTimer);
+    watcher.stop();
     await httpServer.stop().catch(() => {});
     await queue.stop().catch(() => {});
     await client.destroy().catch(() => {});

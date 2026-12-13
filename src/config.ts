@@ -89,6 +89,12 @@ export interface DaemonConfig {
     includeRouteChats: boolean;
     maxMessagesPerChat: number;
   };
+  /** How chats named in routes and catchUp.historyChats are watched while running. */
+  watch: {
+    pollIntervalMs: number;
+    /** Channels/supergroups kept open in mtcute. Telegram allows at most 10. */
+    maxOpenChats: number;
+  };
   delivery: {
     timeoutMs: number;
     /** 0 = retry forever. */
@@ -204,6 +210,11 @@ export function loadDaemonConfig(configPath = getConfigPath(), opts: { createTok
   if (!token) throw new ConfigError('no MCP token configured (mcp.token, mcp.tokenFile or TELEGRAM_MCP_TOKEN)');
 
   const catchUp = isObject(raw.catchUp) ? raw.catchUp : {};
+  const watch = isObject(raw.watch) ? raw.watch : {};
+  const pollIntervalMs = optNumber(watch.pollIntervalMs, 'watch.pollIntervalMs') ?? 60_000;
+  if (pollIntervalMs < 10_000) throw new ConfigError('watch.pollIntervalMs must be at least 10000');
+  const maxOpenChats = optNumber(watch.maxOpenChats, 'watch.maxOpenChats') ?? 5;
+  if (maxOpenChats > 10) throw new ConfigError('watch.maxOpenChats must be at most 10 (Telegram limit)');
   const delivery = isObject(raw.delivery) ? raw.delivery : {};
   const dedupe = isObject(raw.dedupe) ? raw.dedupe : {};
 
@@ -222,6 +233,7 @@ export function loadDaemonConfig(configPath = getConfigPath(), opts: { createTok
       includeRouteChats: optBool(catchUp.includeRouteChats, 'catchUp.includeRouteChats') ?? true,
       maxMessagesPerChat: optNumber(catchUp.maxMessagesPerChat, 'catchUp.maxMessagesPerChat') ?? 500,
     },
+    watch: { pollIntervalMs, maxOpenChats },
     delivery: {
       timeoutMs: optNumber(delivery.timeoutMs, 'delivery.timeoutMs') ?? 15_000,
       maxAttempts: optNumber(delivery.maxAttempts, 'delivery.maxAttempts') ?? 0,
