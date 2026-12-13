@@ -1,5 +1,4 @@
 import type { TelegramClient, Message } from '@mtcute/bun';
-import { Dispatcher } from '@mtcute/dispatcher';
 import type { ToolInfo } from './index.js';
 
 // Store active wait contexts - key can be either chat ID or username
@@ -44,45 +43,41 @@ export async function handleWaitTools(
   }
 }
 
-// Set up global message listener
-export function setupMessageListener(client: TelegramClient) {
-  const dp = Dispatcher.for(client);
+// Called by the daemon's single dispatcher for every new message.
+export function notifyWaiters(msg: Message) {
+  if (msg.isOutgoing) {
+    // Skip outgoing messages
+    return;
+  }
   
-  dp.onNewMessage(async (msg) => {
-    if (msg.isOutgoing) {
-      // Skip outgoing messages
-      return;
-    }
+  // Build array of possible keys to check
+  const possibleKeys: string[] = [
+    String(msg.chat.id), // Chat ID
+  ];
+  
+  if (msg.chat.username) {
+    possibleKeys.push(msg.chat.username); // Username without @
+    possibleKeys.push(`@${msg.chat.username}`); // Username with @
+  }
+  
+  // Find the first matching wait context
+  let waitContext;
+  for (const key of possibleKeys) {
+    waitContext = activeWaits.get(key);
+    if (waitContext) break;
+  }
+  
+  if (waitContext) {
+    // Clear the timeout and resolve the promise
+    clearTimeout(waitContext.timeout);
     
-    // Build array of possible keys to check
-    const possibleKeys: string[] = [
-      String(msg.chat.id), // Chat ID
-    ];
-    
-    if (msg.chat.username) {
-      possibleKeys.push(msg.chat.username); // Username without @
-      possibleKeys.push(`@${msg.chat.username}`); // Username with @
-    }
-    
-    // Find the first matching wait context
-    let waitContext;
+    // Delete all possible keys
     for (const key of possibleKeys) {
-      waitContext = activeWaits.get(key);
-      if (waitContext) break;
+      activeWaits.delete(key);
     }
     
-    if (waitContext) {
-      // Clear the timeout and resolve the promise
-      clearTimeout(waitContext.timeout);
-      
-      // Delete all possible keys
-      for (const key of possibleKeys) {
-        activeWaits.delete(key);
-      }
-      
-      waitContext.resolve(msg);
-    }
-  });
+    waitContext.resolve(msg);
+  }
 }
 
 async function waitForReply(_client: TelegramClient, args: any) {

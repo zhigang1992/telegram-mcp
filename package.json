@@ -25,12 +25,16 @@
     },
     "files": [
         "src",
+        "scripts",
+        "examples",
         "README.md"
     ],
     "packageManager": "bun@1.2.16",
     "scripts": {
         "dev": "bun --watch ./src/main.ts",
         "start": "bun ./src/main.ts",
+        "daemon": "bun ./src/main.ts daemon",
+        "test": "bun test",
         "build": "bun build ./src/main.ts --compile --outfile telegram-mcp",
         "inspector": "@modelcontextprotocol/inspector"
     },
