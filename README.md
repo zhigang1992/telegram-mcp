@@ -142,15 +142,72 @@ tail -f ~/.telegram-mcp/logs/daemon.log
 scripts/uninstall-launchd.sh                                       # remove
 ```
 
-Health and status:
+#### pm2 instead of launchd
+
+Use one or the other, not both: the second daemon would only fail on the
+session lock.
+
+```bash
+# from source
+pm2 start "$PWD/src/main.ts" --name telegram-mcp --interpreter "$(which bun)" --restart-delay 15000 -- daemon
+# compiled binary
+pm2 start /absolute/path/to/telegram-mcp --name telegram-mcp --interpreter none --restart-delay 15000 -- daemon
+
+pm2 save                 # remember the process list
+pm2 startup              # prints the command that starts pm2 at boot
+pm2 restart telegram-mcp
+```
+
+The daemon still writes its own log to `~/.telegram-mcp/logs/daemon.log`;
+`pm2 logs telegram-mcp` only shows crashes and library output.
+
+#### If the daemon hangs at startup with no log output
+
+Seen on a Mac whose home directory is on an external volume: `bun` started by
+launchd or pm2 hung while opening files, before the daemon could log anything,
+although the same command worked in a terminal. It later cleared up without a
+confirmed cause. One possibility is macOS waiting for a privacy permission for
+files on removable volumes. Things to check:
+
+- an unanswered permission dialog on the Mac's screen;
+- System Settings → Privacy & Security → Files and Folders (Removable Volumes)
+  or Full Disk Access, for `bun` (or the compiled `telegram-mcp`) and for the
+  program that starts it;
+- whether `telegram-mcp daemon` starts from a terminal. Stop the hung process
+  first.
+
+#### Several accounts
+
+Run one daemon per account. Each needs its own home directory, session file,
+port, and service label or name. Set `telegram.storagePath` and `mcp.port` in
+each home's `config.json`, for example `~/.telegram-mcp-work/config.json` with
+port 7788, then:
+
+```bash
+export TELEGRAM_MCP_HOME=~/.telegram-mcp-work
+telegram-mcp login       # only if this account has no session file yet
+
+# launchd
+scripts/install-launchd.sh --bin /absolute/path/to/telegram-mcp --label app.telegram-mcp.work
+# or pm2
+pm2 start /absolute/path/to/telegram-mcp --name telegram-mcp-work --interpreter none --restart-delay 15000 -- daemon
+```
+
+The token, queue, dedupe log and daemon log live in that home, so nothing is
+shared. Do not set `TELEGRAM_MCP_CONFIG`, `TELEGRAM_STORAGE_PATH` or
+`TELEGRAM_MCP_TOKEN` globally, or the daemons will share them. A stdio client
+picks its account with `"env": { "TELEGRAM_MCP_HOME": "/Users/you/.telegram-mcp-work" }`;
+an HTTP client uses that daemon's port and token.
+
+#### Health and status
 
 ```bash
 curl -s http://127.0.0.1:7787/health
 curl -s -H "Authorization: Bearer $(cat ~/.telegram-mcp/mcp-token)" http://127.0.0.1:7787/status
 ```
 
-`/status` shows the logged-in user, open MCP sessions, routes and queue counts
-(`pending`, `dead`).
+`/status` shows the logged-in user, open MCP sessions, routes, watched chats
+(`open`, `polling` or `starting`) and queue counts (`pending`, `dead`).
 
 ### 4. Point MCP clients at the daemon
 
@@ -213,6 +270,10 @@ For Claude Code:
     "includeRouteChats": true,    // ...plus every chat named in a route's "chats"
     "maxMessagesPerChat": 500
   },
+  "watch": {                      // chats named in routes and historyChats, see "Which messages arrive"
+    "pollIntervalMs": 60000,      // how often each chat's history is checked (min 10000)
+    "maxOpenChats": 5             // channels/supergroups followed more closely (0-10)
+  },
   "delivery": {
     "timeoutMs": 15000,           // per webhook request
     "maxAttempts": 0,             // 0 = retry forever
@@ -247,7 +308,9 @@ any entry may match.
 | `hasMedia` | `true`: only messages with media; `false`: only messages without |
 | `includeService` | include service messages (joins, pins…); default `false` |
 
-An empty `filters` object matches every incoming message.
+An empty `filters` object matches every incoming message the daemon receives.
+That is not every message in your account: see
+[Which messages arrive](#which-messages-arrive).
 
 Example: alerts from two ops chats go to one webhook, and all direct messages
 (including the ones you send) go to another:
@@ -281,8 +344,8 @@ Example: alerts from two ops chats go to one webhook, and all direct messages
 
 A complete file is in [`examples/config.example.json`](examples/config.example.json).
 
-**Reloading.** The daemon reloads `routes`, `delivery`, `dedupe` and `catchUp`
-when the config file changes, or on `kill -HUP <pid>`. It rejects an invalid
+**Reloading.** The daemon reloads `routes`, `watch`, `delivery`, `dedupe` and
+`catchUp` when the config file changes, or on `kill -HUP <pid>`. It rejects an invalid
 file, keeps the previous config and logs the error. Changes to `telegram`,
 `mcp`, `dataDir` or `logFile` need a restart
 (`launchctl kickstart -k gui/$(id -u)/app.telegram-mcp.daemon`).
@@ -317,8 +380,8 @@ file, keeps the previous config and logs the error. Changes to `telegram`,
 }
 ```
 
-`source` is `update` (live, or replayed by mtcute catch-up) or `history` (read
-from chat history after downtime). `media` is `null` or a summary: `type` plus
+`source` is `update` (live, or replayed by mtcute catch-up) or `history` (found
+by reading the chat's history, while running or after downtime). `media` is `null` or a summary: `type` plus
 fields such as `fileName`, `mimeType`, `fileSize`, `duration`, `width`,
 `height` and `emoji`. Media files themselves are not sent.
 
@@ -352,14 +415,49 @@ const ok = crypto.timingSafeEqual(Buffer.from(expected), Buffer.from(req.headers
 - Messages are deduplicated by `chatId:msgId` across live updates, catch-up
   and history reads.
 
-### Missed messages
+### Which messages arrive
 
-- With `catchUp.enabled`, mtcute replays updates that arrived while the daemon
-  was down.
-- For chats in `catchUp.historyChats` and in route `chats` filters, the daemon
-  also reads chat history newer than the last message it processed in that
-  chat, up to `maxMessagesPerChat`. The first time it sees a chat it only
-  records the latest message id, so old history is not replayed.
+Telegram does not push every message to every session. For some channels and
+supergroups it [may send fewer updates or none](https://core.telegram.org/api/updates#subscribing-to-updates-of-channelssupergroups),
+even if you are a member, and it does not say so. The daemon therefore watches
+the chats it knows you care about.
+
+**Chats named in an enabled route's `chats` filter or in
+`catchUp.historyChats`** are watched actively:
+
+- The first `watch.maxOpenChats` channels and supergroups are kept "open", like
+  a chat on screen in a Telegram app. Their messages usually arrive within
+  seconds. Telegram allows at most 10 of these.
+- The history of every watched chat is also checked every
+  `watch.pollIntervalMs`, so a message that was never pushed arrives at the next
+  check, normally within about a minute. Checks run one chat at a time with a
+  2-second pause, so with more than about 30 chats a round takes longer than a
+  minute. If Telegram answers with a flood wait, checks pause for that long.
+- After a restart, reading continues where it stopped, so messages sent while
+  the daemon was down are delivered (unless `catchUp.enabled` is `false`).
+- A chat you add to the config is watched from that moment; older messages are
+  not delivered. A chat you remove is released.
+
+Limits: one check reads at most `catchUp.maxMessagesPerChat` messages; if more
+arrived since the last one, the oldest are skipped and a warning is logged.
+Messages deleted before a check are not seen. The account must be able to read
+the chat.
+
+**Routes that name no chats** (for example only `chatTypes` or `keywords`, or no
+filters at all) see whatever Telegram pushes, plus the chats watched because
+of other settings:
+
+- Private chats and basic groups: reliable in practice. Telegram numbers their
+  updates in one sequence, so mtcute notices gaps and fills them, also after
+  downtime.
+- Channels and supergroups: **not guaranteed.** If Telegram sends nothing for
+  one, the daemon cannot know that a message is missing, and restarting does not
+  reliably recover it. If such a chat matters, name it in `chats` or add it to
+  `catchUp.historyChats`; messages found that way are checked against every
+  route.
+
+Messages sent through this daemon's own MCP tools are not announced as updates
+either, so a route with `outgoing: "include"` sees them only in watched chats.
 
 ## Tools
 

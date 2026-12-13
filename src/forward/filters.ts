@@ -1,5 +1,6 @@
-import type { ChatKind, OutgoingMode, RouteConfig, RouteFiltersConfig } from '../config.js';
+import type { ChatKind, DaemonConfig, OutgoingMode, RouteConfig, RouteFiltersConfig } from '../config.js';
 import type { MessagePayload } from './types.js';
+import type { WatchTarget } from './watcher.js';
 
 /** Peer reference normalised for matching: numeric ids as strings, usernames lowercase without "@". */
 interface PeerRefs {
@@ -114,7 +115,7 @@ export function matchingRoutes(routes: CompiledRoute[], m: MessagePayload): Comp
   return routes.filter((r) => r.enabled && matchesFilters(r.filters, m));
 }
 
-/** Chats named in route filters, used to decide which chats get history catch-up. */
+/** Chats named in the filters of enabled routes. */
 export function routeChatRefs(routes: RouteConfig[]): Array<string | number> {
   const out: Array<string | number> = [];
   for (const r of routes) {
@@ -122,4 +123,13 @@ export function routeChatRefs(routes: RouteConfig[]): Array<string | number> {
     for (const c of r.filters?.chats ?? []) out.push(c);
   }
   return out;
+}
+
+/** Every chat the daemon watches actively, and whether it catches up on messages missed while down. */
+export function watchTargets(config: Pick<DaemonConfig, 'routes' | 'catchUp'>): WatchTarget[] {
+  const { enabled, historyChats, includeRouteChats } = config.catchUp;
+  return [
+    ...historyChats.map((ref) => ({ ref, resume: enabled })),
+    ...routeChatRefs(config.routes).map((ref) => ({ ref, resume: enabled && includeRouteChats })),
+  ];
 }

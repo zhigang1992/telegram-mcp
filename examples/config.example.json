@@ -14,6 +14,10 @@
     "includeRouteChats": true,
     "maxMessagesPerChat": 500
   },
+  "watch": {
+    "pollIntervalMs": 60000,
+    "maxOpenChats": 5
+  },
   "delivery": {
     "timeoutMs": 15000,
     "maxAttempts": 0,
