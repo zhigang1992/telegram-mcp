@@ -100,10 +100,10 @@ export async function runStdioProxy() {
     }
   }));
 
-  server.setRequestHandler(CallToolRequestSchema, (request) => track(async () => {
+  server.setRequestHandler(CallToolRequestSchema, (request, { signal }) => track(async () => {
     try {
       return await withUpstream((c) =>
-        c.callTool(request.params, undefined, { timeout: CALL_TIMEOUT_MS, resetTimeoutOnProgress: true }),
+        c.callTool(request.params, undefined, { signal, timeout: CALL_TIMEOUT_MS, resetTimeoutOnProgress: true }),
       );
     } catch (e: any) {
       return {

@@ -78,6 +78,7 @@ export interface DaemonConfig {
     host: string;
     port: number;
     token: string;
+    tokenFile: string;
   };
   /** Extra listener that serves only /health, without a token. Null = off. */
   health: { host: string; port: number } | null;
@@ -173,6 +174,19 @@ function tokenFilePath(mcp: Record<string, any>, baseDir: string): string {
   return path.join(getHome(), 'mcp-token');
 }
 
+/** Everything of the daemon's that holds secrets or messages, wherever the config puts it. */
+export function privatePaths(config: DaemonConfig): string[] {
+  const session = config.telegram.storagePath;
+  return [
+    config.home,
+    config.configPath,
+    config.mcp.tokenFile,
+    ...['', '-wal', '-shm', '-journal'].map((suffix) => session + suffix),
+    ...['', '-wal', '-shm', '-journal'].map((suffix) => path.join(config.dataDir, 'forwarder.sqlite') + suffix),
+    config.logFile,
+  ];
+}
+
 /** Full daemon configuration (validated). Throws ConfigError on problems. */
 export function loadDaemonConfig(configPath = getConfigPath(), opts: { createToken?: boolean } = {}): DaemonConfig {
   const home = getHome();
@@ -236,7 +250,7 @@ export function loadDaemonConfig(configPath = getConfigPath(), opts: { createTok
     home,
     configPath,
     telegram: { apiId, apiHash, storagePath: resolvePath(storageRaw) },
-    mcp: { host, port, token },
+    mcp: { host, port, token, tokenFile: tokenFilePath(mcp, baseDir) },
     health,
     dataDir: resolvePath(optString(raw.dataDir, 'dataDir') ?? home),
     logFile: resolvePath(optString(raw.logFile, 'logFile') ?? path.join(home, 'logs', 'daemon.log')),
