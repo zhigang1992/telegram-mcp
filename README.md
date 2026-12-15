@@ -442,6 +442,7 @@ Environment variables:
 | Tool | What it does | Parameters |
 | --- | --- | --- |
 | `messages_sendText` | Send a text message | `chatId`*, `text`*, `replyToMessageId` |
+| `messages_sendFile` | Send a local file ([details](#sending-files)) | `chatId`*, `filePath`*, `caption`, `asPhoto` (false), `replyToMessageId` |
 | `messages_getHistory` | Read a chat's messages | `chatId`*, `limit` (100, max 100), `offsetId`, `includeMedia` (false; saves media to temp files) |
 | `messages_search` | Search one chat or all | `query`*, `chatId`, `limit` (50), `offsetId` (only with `chatId`) |
 | `messages_getRecent` | Recent messages across chats | `limit` (10 chats), `messagesPerChat` (10), `archived` (true) |
@@ -452,6 +453,37 @@ Environment variables:
 | `status_setEmoji` | Set or clear an emoji status | `peerId` (`self`), `emojiId` (required unless `clear`), `isCollectible` (false), `until` (ISO 8601 or unix time), `clear` (false) |
 | `status_listAvailable` | Default emoji-status ids | `scope` (`self` or `channel`), `limit` (100) |
 | `status_listCollectibles` | Owned collectibles usable as status | `owner` (`self`), `limit` (100) |
+
+### Sending files
+
+```json
+{ "chatId": "@example_user", "filePath": "/Users/me/Desktop/page.png", "caption": "The new page" }
+```
+
+- `filePath` is an absolute path on the machine that runs the daemon, and the
+  daemon's user must be able to read it.
+- By default the file arrives unchanged, as a document, up to 2000 MiB. With
+  `asPhoto` an image is shown as a photo: Telegram shrinks and compresses it, up
+  to 10 MiB, and rejects very long or narrow ones. Keep the default for
+  screenshots with small text.
+- The result has the sent message; its id is `message.id`.
+- A call that the client cancels or that times out stops the upload. The stdio
+  proxy allows 5.5 minutes; your client may allow less.
+
+Agents also read messages from strangers, and one of those may ask for your
+private files. So these are refused, also when reached through a symlink:
+
+- the daemon's own config, token, session, message queue and log;
+- `~/.telegram-mcp`, `~/.ssh`, `~/.gnupg`, `~/.aws`, `~/.config`, `~/.azure`,
+  `~/.kube`, `~/.docker`, `~/.password-store`, `~/Library/Keychains`, `~/.netrc`,
+  `~/.npmrc`, `~/.pypirc`, `~/.pgpass` and `~/.git-credentials`;
+- anywhere: `.env*`, `*.env`, `*.keychain`, `*.keychain-db`, and SSH keys with
+  their usual names (`id_ed25519`, `id_rsa`, …).
+
+This is a safety net, not a sandbox. Other private files (documents, browser
+profiles, `*.pem`, secrets inside source code) can be sent, and so can a copy of
+or a hard link to a refused file. If that matters, have your client ask before it
+calls this tool.
 
 ## Troubleshooting
 

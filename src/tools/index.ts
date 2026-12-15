@@ -14,6 +14,13 @@ export type ToolInfo = {
   };
 };
 
+export type ToolContext = {
+  /** Aborted when the client cancels the call, for example because it timed out. */
+  signal?: AbortSignal;
+  /** Files and directories that must never be sent. */
+  privatePaths?: string[];
+};
+
 export function registerTools(): ToolInfo[] {
   return [
     ...messageTools,
@@ -26,11 +33,12 @@ export function registerTools(): ToolInfo[] {
 export async function handleToolCall(
   name: string,
   args: any,
-  client: TelegramClient
+  client: TelegramClient,
+  context: ToolContext = {}
 ) {
   // Route to appropriate handler based on tool name prefix
   if (name.startsWith('messages_')) {
-    return handleMessageTools(name, args, client);
+    return handleMessageTools(name, args, client, context);
   } else if (name.startsWith('dialogs_')) {
     return handleDialogTools(name, args, client);
   } else if (name === 'call_request') {

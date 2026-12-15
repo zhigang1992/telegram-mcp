@@ -3,7 +3,7 @@ import { Dispatcher } from '@mtcute/dispatcher';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { configHash } from './config-edit.js';
-import { ConfigError, type DaemonConfig, getConfigPath, loadDaemonConfig } from './config.js';
+import { ConfigError, type DaemonConfig, getConfigPath, loadDaemonConfig, privatePaths } from './config.js';
 import { type CompiledRoute, compileRoutes, watchTargets } from './forward/filters.js';
 import { Forwarder } from './forward/forwarder.js';
 import { chatKind, normalizeMessage } from './forward/normalize.js';
@@ -121,7 +121,7 @@ export async function runDaemon(configArg?: string) {
       host: config.mcp.host,
       port: config.mcp.port,
       token: config.mcp.token,
-      createServer: () => createMcpServer(client),
+      createServer: () => createMcpServer(client, privatePaths(config)),
       log,
       health: () => health.status(),
       admin: {
