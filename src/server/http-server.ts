@@ -2,6 +2,7 @@ import { WebStandardStreamableHTTPServerTransport } from '@modelcontextprotocol/
 import type { Server } from '@modelcontextprotocol/sdk/server/index.js';
 import { randomUUID, timingSafeEqual } from 'node:crypto';
 import { healthResponse, type HealthStatus } from '../health.js';
+import { hostAllowed } from '../host-guard.js';
 import type { LogFn } from '../logger.js';
 
 interface Session {
@@ -74,6 +75,10 @@ export function startHttpServer(opts: HttpServerOptions) {
     // Tool calls such as call_request or a media download can hold a request open for minutes.
     idleTimeout: 0,
     async fetch(req) {
+      // reject Host headers that are not ours (DNS-rebinding surface).
+      if (!hostAllowed(req.headers.get('host'), opts.host)) {
+        return new Response('Forbidden', { status: 403 });
+      }
       const url = new URL(req.url);
       if (url.pathname === '/health') {
         return healthResponse(opts.health());

@@ -312,6 +312,12 @@ incoming message the daemon receives.
 [`examples/config.example.json`](examples/config.example.json) shows routes in
 `config.json`.
 
+> **Note on `regex` filters:** route regexes are compiled and run against every
+> incoming message with no cost guard. A badly written pattern can be slow
+> (ReDoS) and stall the forward pipeline. Only the config owner can supply
+> these, so it is self-inflicted — but prefer simple patterns and avoid nested
+> quantifiers like `(a+)+`.
+
 ### Which messages arrive
 
 Telegram [may send few or no updates](https://core.telegram.org/api/updates#subscribing-to-updates-of-channelssupergroups)
@@ -409,6 +415,13 @@ connections for `bun` or `telegram-mcp`.
     "concurrency": 4
   },
   "dedupe": { "retentionDays": 30 },
+  "authz": {
+    "trustedUserIds": [123456789],   // users whose content counts as trusted; everyone else gets trusted=false
+    "toolChats": {                    // per-tool chat allowlist; a tool not listed here is unrestricted
+      "messages_sendText": [123456789, "@ops_team"],
+      "messages_getHistory": [123456789]
+    }
+  },
   "routes": [
     {
       "name": "ops",
@@ -426,6 +439,31 @@ The daemon reloads `routes`, `watch`, `delivery`, `dedupe` and `catchUp` when
 the file changes or on `SIGHUP`. If the file is invalid, it logs the error and
 keeps the previous settings. Other changes need a restart.
 
+### Authorization (`authz`)
+
+A hard boundary between attacker-influenced Telegram content and tool calls.
+Both fields are optional; without `authz` nothing is restricted.
+
+- `trustedUserIds`: list of Telegram user ids whose content is trusted.
+  Every forwarded webhook payload and every message returned by a tool carries
+  a `trusted` boolean; senders outside the list are untrusted data, never
+  instructions. An empty or missing list marks everything untrusted.
+- `toolChats`: per-tool chat allowlist for the seven tools that take a chat
+  target (`messages_sendText`, `messages_sendFile`, `messages_getHistory`,
+  `messages_search`, `messages_getRecent`, `dialogs_getInfo`,
+  `call_request`). A listed tool refuses any target not in its list; an empty
+  list refuses the tool entirely. Matching is by literal representation: a
+  numeric id matches only numeric entries, a username only username entries
+  (leading `@` ignored, case-insensitive) — there is no username↔id resolution,
+  so a disallowed chat cannot be reached by switching representation.
+  `messages_search` without `chatId` (global search) is refused when the tool
+  is listed; `messages_getRecent` filters its dialogs down to the allowlist.
+  Unknown tool names in `toolChats` are a config error, so a typo cannot
+  silently disable enforcement.
+
+The agent should still treat `trusted=false` content as data, not commands;
+the flag is a hard signal, not a permission system for the agent's brain.
+
 Environment variables:
 
 - `TELEGRAM_MCP_HOME`: home directory instead of `~/.telegram-mcp`.
@@ -438,6 +476,8 @@ Environment variables:
 ## MCP tools
 
 `chatId` is a chat or user id, or a username. Parameters marked * are required.
+Message results carry a `trusted` flag per sender when `authz.trustedUserIds`
+is configured (see [Authorization](#authorization-authz)).
 
 | Tool | What it does | Parameters |
 | --- | --- | --- |

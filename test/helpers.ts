@@ -16,6 +16,7 @@ export function makeMessage(over: Overrides = {}): MessagePayload {
     text: 'hello world',
     isOutgoing: false,
     isService: false,
+    trusted: false,
     replyTo: null,
     threadId: null,
     isForwarded: false,

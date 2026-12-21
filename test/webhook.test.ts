@@ -7,12 +7,13 @@ import { makeMessage } from './helpers.js';
 
 const received: Array<{ headers: Headers; body: string }> = [];
 let status = 200;
+let respBody = 'ok';
 const server = Bun.serve({
   port: 0,
   hostname: '127.0.0.1',
   async fetch(req) {
     received.push({ headers: req.headers, body: await req.text() });
-    return new Response('ok', { status, headers: status === 429 ? { 'Retry-After': '7' } : {} });
+    return new Response(respBody, { status, headers: status === 429 ? { 'Retry-After': '7' } : {} });
   },
 });
 afterAll(() => server.stop(true));
@@ -59,6 +60,23 @@ describe('webhook delivery', () => {
       expect((e as WebhookError).retryAfterMs).toBe(7_000);
     } finally {
       status = 200;
+    }
+  });
+
+  test('the response body never reaches the error (no echo into logs/queue)', async () => {
+    const [route] = compileRoutes([{ name: 'r', url: `http://127.0.0.1:${server.port}/`, filters: {} }]);
+    status = 500;
+    respBody = 'leaked-secret-message-content';
+    try {
+      await sendWebhook(job(), route, 5_000);
+      throw new Error('expected failure');
+    } catch (e) {
+      expect(e).toBeInstanceOf(WebhookError);
+      expect((e as WebhookError).message).toBe('HTTP 500');
+      expect((e as WebhookError).message).not.toContain('leaked-secret-message-content');
+    } finally {
+      status = 200;
+      respBody = 'ok';
     }
   });
 });

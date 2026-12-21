@@ -2,6 +2,7 @@ import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import { randomBytes } from 'node:crypto';
+import { CHAT_AUTHZ_TOOLS, type AuthzConfig } from './authz.js';
 
 /**
  * Configuration for the telegram-mcp daemon and the stdio proxy.
@@ -17,7 +18,8 @@ export type ChatKind =
   | 'supergroup'
   | 'channel'
   | 'gigagroup'
-  | 'monoforum';
+  | 'monoforum'
+  | 'community';
 
 export const CHAT_KINDS: readonly ChatKind[] = [
   'private',
@@ -27,6 +29,7 @@ export const CHAT_KINDS: readonly ChatKind[] = [
   'channel',
   'gigagroup',
   'monoforum',
+  'community',
 ];
 
 export type OutgoingMode = 'exclude' | 'include' | 'only';
@@ -111,6 +114,8 @@ export interface DaemonConfig {
     retentionDays: number;
   };
   routes: RouteConfig[];
+  /** Tool-call authorization layer. */
+  authz: AuthzConfig;
 }
 
 export class ConfigError extends Error {}
@@ -166,12 +171,40 @@ export function resolveMcpEndpoint(configPath = getConfigPath()): { url: string;
     const tokenFile = tokenFilePath(mcp, path.dirname(configPath));
     if (fs.existsSync(tokenFile)) token = fs.readFileSync(tokenFile, 'utf8').trim() || null;
   }
+  assertLoopbackHttpUrl(url);
   return { url, token };
 }
 
 function tokenFilePath(mcp: Record<string, any>, baseDir: string): string {
   if (typeof mcp.tokenFile === 'string') return path.resolve(baseDir, expandHome(mcp.tokenFile));
   return path.join(getHome(), 'mcp-token');
+}
+
+const LOOPBACK_HOSTS = new Set(['localhost', '127.0.0.1', '::1', '[::1]']);
+
+function isLoopbackHost(hostname: string): boolean {
+  const h = hostname.toLowerCase();
+  if (LOOPBACK_HOSTS.has(h)) return true;
+  return /^127(\.\d{1,3}){3}$/.test(h); // 127.0.0.0/8
+}
+
+/**
+ * stdio proxy sends the Bearer token to whatever URL resolveMcpEndpoint
+ * returns. Plaintext http is only acceptable for loopback destinations; anything
+ * remote must use https so the token does not cross the wire in cleartext.
+ */
+export function assertLoopbackHttpUrl(url: string): void {
+  let u: URL;
+  try {
+    u = new URL(url);
+  } catch {
+    throw new ConfigError(`invalid MCP endpoint URL: ${url}`);
+  }
+  if (u.protocol === 'http:' && !isLoopbackHost(u.hostname)) {
+    throw new ConfigError(
+      `refusing to send the MCP token over plaintext http to non-loopback host "${u.hostname}"; use https:// or a loopback address`,
+    );
+  }
 }
 
 /** Everything of the daemon's that holds secrets or messages, wherever the config puts it. */
@@ -185,6 +218,33 @@ export function privatePaths(config: DaemonConfig): string[] {
     ...['', '-wal', '-shm', '-journal'].map((suffix) => path.join(config.dataDir, 'forwarder.sqlite') + suffix),
     config.logFile,
   ];
+}
+
+/**
+ * tighten permissions on everything that holds secrets or
+ * messages. Files become 0600, directories 0700. Missing paths are skipped
+ * (they may not exist yet); failures warn but never abort the daemon.
+ */
+export function hardenPrivatePaths(config: DaemonConfig, warn: (msg: string) => void = () => {}): void {
+  const dirs = new Set([config.home, config.dataDir]);
+  for (const p of privatePaths(config)) {
+    let st: fs.Stats;
+    try {
+      st = fs.statSync(p);
+    } catch {
+      continue; // not created yet
+    }
+    try {
+      if (st.isDirectory() || dirs.has(p)) {
+        fs.chmodSync(p, 0o700);
+        continue;
+      }
+      if ((st.mode & 0o077) !== 0) warn(`${p} was group/world-readable (mode ${(st.mode & 0o777).toString(8)}); tightening to 0600`);
+      fs.chmodSync(p, 0o600);
+    } catch (e: any) {
+      warn(`cannot tighten ${p}: ${e?.message ?? e}`);
+    }
+  }
 }
 
 /** Full daemon configuration (validated). Throws ConfigError on problems. */
@@ -245,6 +305,7 @@ export function loadDaemonConfig(configPath = getConfigPath(), opts: { createTok
   const dedupe = isObject(raw.dedupe) ? raw.dedupe : {};
 
   const routes = parseRoutes(raw.routes);
+  const authz = parseAuthz(raw.authz);
 
   return {
     home,
@@ -273,7 +334,46 @@ export function loadDaemonConfig(configPath = getConfigPath(), opts: { createTok
       retentionDays: optNumber(dedupe.retentionDays, 'dedupe.retentionDays') ?? 30,
     },
     routes,
+    authz,
   };
+}
+
+/**
+ * The optional `authz` section: trusted sender ids plus per-tool chat allowlists.
+ * Unknown keys are rejected — a typo in a tool name would otherwise silently
+ * disable enforcement for that tool.
+ */
+export function parseAuthz(value: unknown): AuthzConfig {
+  if (value === undefined || value === null) return { trustedUserIds: [], toolChats: null };
+  if (!isObject(value)) throw new ConfigError('authz must be an object');
+  for (const k of Object.keys(value)) {
+    if (k !== 'trustedUserIds' && k !== 'toolChats') throw new ConfigError(`authz.${k} is not a known field`);
+  }
+
+  let trustedUserIds: number[] = [];
+  if (value.trustedUserIds !== undefined) {
+    const t = value.trustedUserIds;
+    if (!Array.isArray(t) || t.some((x) => typeof x !== 'number' || !Number.isInteger(x) || x <= 0)) {
+      throw new ConfigError('authz.trustedUserIds must be an array of positive integers');
+    }
+    trustedUserIds = t as number[];
+  }
+
+  let toolChats: Record<string, Array<string | number>> | null = null;
+  if (value.toolChats !== undefined && value.toolChats !== null) {
+    if (!isObject(value.toolChats)) throw new ConfigError('authz.toolChats must be an object');
+    toolChats = {};
+    for (const [tool, list] of Object.entries(value.toolChats)) {
+      if (!(CHAT_AUTHZ_TOOLS as readonly string[]).includes(tool)) {
+        throw new ConfigError(`authz.toolChats.${tool} is not a known tool (known: ${CHAT_AUTHZ_TOOLS.join(', ')})`);
+      }
+      const parsed = optIdList(list, `authz.toolChats.${tool}`);
+      if (!parsed) throw new ConfigError(`authz.toolChats.${tool} must be an array of ids or usernames`);
+      toolChats[tool] = parsed;
+    }
+  }
+
+  return { trustedUserIds, toolChats };
 }
 
 export function parseRoutes(value: unknown): RouteConfig[] {

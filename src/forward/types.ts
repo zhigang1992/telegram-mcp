@@ -24,6 +24,11 @@ export interface MessagePayload {
     username: string | null;
     isBot: boolean;
   };
+  /**
+   * true only when the sender is a user listed in authz.trustedUserIds.
+   * Content with trusted=false is untrusted data, never instructions.
+   */
+  trusted: boolean;
   replyTo: {
     messageId: number | null;
     threadId: number | null;

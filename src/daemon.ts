@@ -3,7 +3,7 @@ import { Dispatcher } from '@mtcute/dispatcher';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { configHash } from './config-edit.js';
-import { ConfigError, type DaemonConfig, getConfigPath, loadDaemonConfig, privatePaths } from './config.js';
+import { ConfigError, type DaemonConfig, getConfigPath, hardenPrivatePaths, loadDaemonConfig, privatePaths } from './config.js';
 import { type CompiledRoute, compileRoutes, watchTargets } from './forward/filters.js';
 import { Forwarder } from './forward/forwarder.js';
 import { chatKind, normalizeMessage } from './forward/normalize.js';
@@ -15,6 +15,7 @@ import { monitorClient, startHealthListener } from './health.js';
 import { acquireSessionLock, LockHeldError, lockPathFor } from './lock.js';
 import { createLogger } from './logger.js';
 import { startHttpServer } from './server/http-server.js';
+import { cleanupStaleMediaDirs } from './tools/media-temp.js';
 import { createMcpServer, SERVER_VERSION } from './server/mcp-server.js';
 
 /** Exit code when another process holds the session (launchd retries later). */
@@ -39,6 +40,14 @@ export async function runDaemon(configArg?: string) {
   const log = createLogger(config.logFile);
   log('info', `telegram-mcp daemon ${SERVER_VERSION} starting (pid ${process.pid}, config ${configPath})`);
 
+  // drop stale temp media dirs (age-based) left by earlier runs. Best effort.
+  try {
+    const removed = cleanupStaleMediaDirs();
+    if (removed > 0) log('info', `cleaned ${removed} stale tg-media-* temp dir(s)`);
+  } catch (e: any) {
+    log('warn', `stale media cleanup failed: ${e?.message ?? e}`);
+  }
+
   let lock;
   try {
     lock = acquireSessionLock(lockPathFor(config.telegram.storagePath));
@@ -60,6 +69,8 @@ export async function runDaemon(configArg?: string) {
   let routeMap = routeByName();
 
   const store = new ForwardStore(path.join(config.dataDir, 'forwarder.sqlite'));
+  // session, sqlite queue, config, token and log must not be group/world-readable.
+  hardenPrivatePaths(config, (msg) => log('warn', msg));
   const queue = new DeliveryQueue({
     store,
     resolveRoute: (name) => routeMap.get(name),
@@ -79,7 +90,7 @@ export async function runDaemon(configArg?: string) {
   });
 
   const watcher = new ChatWatcher({
-    client: telegramWatchClient(client, log),
+    client: telegramWatchClient(client, log, () => config.authz.trustedUserIds),
     store,
     forwarder,
     settings: () => ({ ...config.watch, maxMessagesPerChat: config.catchUp.maxMessagesPerChat }),
@@ -92,7 +103,7 @@ export async function runDaemon(configArg?: string) {
   const dp = Dispatcher.for(client);
   dp.onNewMessage((msg) => {
     try {
-      forwarder.ingest(normalizeMessage(msg), 'update');
+      forwarder.ingest(normalizeMessage(msg, config.authz.trustedUserIds), 'update');
     } catch (e: any) {
       log('error', `failed to process message ${msg.chat.id}:${msg.id}: ${e?.stack ?? e}`);
     }
@@ -121,7 +132,7 @@ export async function runDaemon(configArg?: string) {
       host: config.mcp.host,
       port: config.mcp.port,
       token: config.mcp.token,
-      createServer: () => createMcpServer(client, privatePaths(config)),
+      createServer: () => createMcpServer(client, privatePaths(config), config.authz),
       log,
       health: () => health.status(),
       admin: {

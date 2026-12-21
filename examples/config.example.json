@@ -24,6 +24,18 @@
     "baseDelayMs": 2000,
     "maxDelayMs": 1800000
   },
+  "authz": {
+    "trustedUserIds": [123456789],
+    "toolChats": {
+      "messages_sendText": [123456789, "@ops_team"],
+      "messages_getHistory": [123456789],
+      "messages_search": [123456789],
+      "messages_getRecent": [123456789],
+      "messages_sendFile": [123456789],
+      "dialogs_getInfo": [123456789],
+      "call_request": [123456789]
+    }
+  },
   "routes": [
     {
       "name": "ops-alerts",

@@ -323,7 +323,12 @@ export function floodWaitMs(e: any): number | null {
   return Math.max(1, seconds) * 1000;
 }
 
-export function telegramWatchClient(client: TelegramClient, log: LogFn): WatchClient {
+export function telegramWatchClient(
+  client: TelegramClient,
+  log: LogFn,
+  /** Live trusted-sender list (config can change on reload). */
+  trustedUserIds: () => number[] = () => [],
+): WatchClient {
   return {
     async resolve(ref) {
       const peer = await client.getPeer(/^-?\d+$/.test(ref) ? Number(ref) : ref);
@@ -334,7 +339,7 @@ export function telegramWatchClient(client: TelegramClient, log: LogFn): WatchCl
       for await (const msg of client.iterHistory(chatId, { minId, limit })) {
         if (msg.id <= minId) break;
         try {
-          out.push(normalizeMessage(msg));
+          out.push(normalizeMessage(msg, trustedUserIds()));
         } catch (e: any) {
           log('error', `failed to process message ${chatId}:${msg.id}: ${e?.stack ?? e}`);
         }
