@@ -316,6 +316,7 @@ async function sendTest(name: string, configPath: string, io: CliIo): Promise<nu
       isService: false,
       chat: { id: 0, type: 'private' as const, title: 'telegram-mcp test', username: null },
       sender: { id: 0, type: 'user' as const, displayName: 'telegram-mcp test', username: null, isBot: false },
+      trusted: false,
       replyTo: null,
       threadId: null,
       isForwarded: false,

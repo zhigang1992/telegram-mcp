@@ -24,10 +24,31 @@ const SECRET_PATHS = [
   '.pgpass',
   '.git-credentials',
   'Library/Keychains',
+  // Telegram Desktop keeps its session data here on macOS.
+  'Library/Application Support',
 ];
 
 /** File or directory names that are refused anywhere: .env*, *.env, keychains, SSH private keys. */
 const SECRET_NAME = /^\.env|\.env$|\.keychain(-db)?$|^id_(rsa|dsa|ecdsa|ed25519)(_sk)?$/i;
+
+/** more secret-shaped names — key material, credential stores, shell histories. */
+const SECRET_NAME_PATTERNS: RegExp[] = [
+  SECRET_NAME,
+  /\.(pem|p12|pfx|kdbx)$/i,
+  /^(secrets?\.|credentials)/i,
+  /^\.(bash|zsh|sh|fish)_history$/i,
+];
+
+/**
+ * pseudo-filesystems that must never be sent. /proc/self/environ (and
+ * same-user /proc/<pid>/environ) carries the daemon's environment — API_HASH,
+ * TELEGRAM_MCP_TOKEN — whenever those come from env.
+ */
+const REFUSED_PREFIXES = ['/proc', '/sys', '/dev'];
+
+function nameIsSecret(name: string): boolean {
+  return SECRET_NAME_PATTERNS.some((re) => re.test(name));
+}
 
 export interface SendableFile {
   /** Symlinks resolved. */
@@ -63,11 +84,16 @@ export function checkSendableFile(filePath: unknown, maxBytes: number, privatePa
   const given = path.resolve(filePath);
   const secrets = [...SECRET_PATHS.map((p) => path.join(os.homedir(), p)), ...privatePaths];
   const refused = [given, real].some(
-    (p) => p.split(path.sep).some((name) => SECRET_NAME.test(name)) || secrets.some((s) => isInside(p, s) || isInside(p, realOrSame(s))),
+    (p) =>
+      p.split(path.sep).some((name) => nameIsSecret(name)) ||
+      REFUSED_PREFIXES.some((pfx) => isInside(p, pfx)) ||
+      secrets.some((s) => isInside(p, s) || isInside(p, realOrSame(s))),
   );
   if (refused) throw new Error(`refusing to send ${filePath}: it is in a location that usually holds secrets`);
 
   if (stat.isDirectory()) throw new Error(`${filePath} is a directory, not a file`);
+  // a hard link to a secret elsewhere passes every path check; refuse those.
+  if (stat.nlink > 1) throw new Error(`refusing to send ${filePath}: it has multiple hard links (nlink ${stat.nlink})`);
   if (!stat.isFile()) throw new Error(`${filePath} is not a regular file`);
   if (stat.size === 0) throw new Error(`${filePath} is empty`);
   if (stat.size > maxBytes) {

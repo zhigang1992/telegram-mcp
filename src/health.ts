@@ -1,4 +1,5 @@
 import type { TelegramClient } from '@mtcute/bun';
+import { hostAllowed } from './host-guard.js';
 import type { LogFn } from './logger.js';
 
 export type HealthReason = 'unauthorized' | 'disconnected' | 'no_response';
@@ -144,6 +145,8 @@ export function startHealthListener(opts: {
         hostname: opts.host,
         port: opts.port,
         fetch(req) {
+          // reject Host headers that are not ours (DNS-rebinding surface).
+          if (!hostAllowed(req.headers.get('host'), opts.host)) return new Response('Forbidden', { status: 403 });
           const isRead = req.method === 'GET' || req.method === 'HEAD';
           if (!isRead || new URL(req.url).pathname !== '/health') return new Response('Not found', { status: 404 });
           return healthResponse(opts.status());

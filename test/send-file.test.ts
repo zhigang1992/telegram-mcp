@@ -58,7 +58,37 @@ describe('checkSendableFile', () => {
     expect(check(path.join(tmp, 'nope.png'))).toThrow('file not found');
     expect(check(tmp)).toThrow('is a directory');
     expect(check(write('empty.txt', ''))).toThrow('is empty');
-    expect(check('/dev/null')).toThrow('not a regular file');
+    // /dev is refused by the blocklist  before the regular-file check runs.
+    expect(check('/dev/null')).toThrow('refusing to send');
+  });
+
+  test('refuses /proc, /sys and /dev outright ', () => {
+    expect(check('/dev/zero')).toThrow('refusing to send');
+    if (process.platform === 'linux') {
+      // /proc/self/environ carries API_HASH / TELEGRAM_MCP_TOKEN when env-borne.
+      expect(check('/proc/self/environ')).toThrow('refusing to send');
+    }
+  });
+
+  test('refuses hard links, which pass every path check ', () => {
+    const real = write('home/Desktop/doc.txt');
+    const hard = path.join(tmp, 'hardlink.txt');
+    fs.linkSync(real, hard);
+    expect(check(hard)).toThrow('multiple hard links');
+    expect(check(real)).toThrow('multiple hard links');
+  });
+
+  test.each([
+    'home/certs/server.pem',
+    'home/vault.kdbx',
+    'home/backup.p12',
+    'home/secrets.json',
+    'home/credentials.xml',
+    'home/.bash_history',
+    'home/.zsh_history',
+    'home/Library/Application Support/Telegram Desktop/data.db',
+  ])('refuses %s ', (rel) => {
+    expect(check(write(rel))).toThrow('refusing to send');
   });
 
   test('refuses files over the limit', () => {

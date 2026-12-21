@@ -1,5 +1,6 @@
 import type { Message, Peer } from '@mtcute/bun';
 import type { ChatKind } from '../config.js';
+import { senderTrusted } from '../authz.js';
 import type { MediaSummary, MessagePayload } from './types.js';
 
 export function chatKind(peer: Peer): ChatKind {
@@ -51,7 +52,7 @@ export function summarizeMedia(media: unknown): MediaSummary | null {
   return out as MediaSummary;
 }
 
-export function normalizeMessage(msg: Message): MessagePayload {
+export function normalizeMessage(msg: Message, trustedUserIds: number[] = []): MessagePayload {
   const chat = msg.chat;
   const sender = msg.sender;
   const reply = safe(() => msg.replyToMessage, null);
@@ -87,6 +88,7 @@ export function normalizeMessage(msg: Message): MessagePayload {
       username: safe(() => sender.username, null),
       isBot: sender.type === 'user' ? safe(() => sender.isBot, false) : false,
     },
+    trusted: senderTrusted(sender, trustedUserIds),
     replyTo,
     threadId,
     isForwarded: safe(() => msg.forward !== null, false),

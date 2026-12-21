@@ -1,7 +1,15 @@
 import type { TelegramClient, Dialog, Message } from '@mtcute/bun';
 import type { ToolContext, ToolInfo } from './index.js';
 import { md } from '@mtcute/markdown-parser';
+import { chatRefAllowed, senderTrusted } from '../authz.js';
 import { checkSendableFile, MAX_FILE_BYTES, MAX_PHOTO_BYTES } from './sendable-file.js';
+import {
+  cleanupStaleMediaDirs,
+  createMediaTempDir,
+  mediaTempFileName,
+  safeMediaExtension,
+  writeMediaFile,
+} from './media-temp.js';
 
 export const messageTools: ToolInfo[] = [
   {
@@ -148,21 +156,21 @@ export async function handleMessageTools(
 ) {
   switch (name) {
     case 'messages_sendText':
-      return await sendTextMessage(client, args);
+      return await sendTextMessage(client, args, context);
     case 'messages_sendFile':
       return await sendFile(client, args, context);
     case 'messages_getHistory':
-      return await getMessageHistory(client, args);
+      return await getMessageHistory(client, args, context);
     case 'messages_search':
-      return await searchMessages(client, args);
+      return await searchMessages(client, args, context);
     case 'messages_getRecent':
-      return await getRecentMessages(client, args);
+      return await getRecentMessages(client, args, context);
     default:
       throw new Error(`Unknown message tool: ${name}`);
   }
 }
 
-async function sendTextMessage(client: TelegramClient, args: any) {
+async function sendTextMessage(client: TelegramClient, args: any, context: ToolContext) {
   const { chatId, text, replyToMessageId } = args;
   
   try {
@@ -180,7 +188,7 @@ async function sendTextMessage(client: TelegramClient, args: any) {
           type: 'text',
           text: JSON.stringify({
             success: true,
-            message: formatMessage(sentMessage),
+            message: formatMessage(sentMessage, trustedIds(context)),
           }, null, 2),
         },
       ],
@@ -227,7 +235,7 @@ async function sendFile(client: TelegramClient, args: any, context: ToolContext)
           type: 'text',
           text: JSON.stringify({
             success: true,
-            message: formatMessage(sentMessage),
+            message: formatMessage(sentMessage, trustedIds(context)),
           }, null, 2),
         },
       ],
@@ -247,7 +255,7 @@ async function sendFile(client: TelegramClient, args: any, context: ToolContext)
   }
 }
 
-async function getMessageHistory(client: TelegramClient, args: any) {
+async function getMessageHistory(client: TelegramClient, args: any, context: ToolContext) {
   const { chatId, limit = 100, offsetId, includeMedia = false } = args;
 
   try {
@@ -262,16 +270,18 @@ async function getMessageHistory(client: TelegramClient, args: any) {
     content.push({
       type: 'text',
       text: JSON.stringify({
-        messages: messages.map(formatMessage),
+        messages: messages.map((m) => formatMessage(m, trustedIds(context))),
         count: messages.length,
       }, null, 2),
     });
 
     // Download media to temp files
     if (includeMedia) {
-      const fs = await import('fs/promises');
       const path = await import('path');
-      const os = await import('os');
+
+      // one mkdtemp dir per batch (0700), sanitized names, O_EXCL|O_NOFOLLOW writes.
+      cleanupStaleMediaDirs(); // best effort: drop stale tg-media-* dirs from earlier runs
+      const mediaDir = createMediaTempDir();
 
       const supportedMediaTypes = ['photo', 'video', 'document', 'voice', 'audio'];
 
@@ -282,13 +292,12 @@ async function getMessageHistory(client: TelegramClient, args: any) {
             // Download media
             const buffer = await client.downloadAsBuffer(media);
 
-            // Save to temp file
-            const tempDir = os.tmpdir();
-            const ext = getFileExtension(media);
-            const fileName = `tg-${msg.chat.id}-${msg.id}.${ext}`;
-            const filePath = path.join(tempDir, fileName);
+            // Save to temp file (safe: allowlisted ext inside the mkdtemp dir)
+            const ext = safeMediaExtension(media);
+            const fileName = mediaTempFileName(msg.chat.id, msg.id, ext);
+            const filePath = path.join(mediaDir, fileName);
 
-            await fs.writeFile(filePath, buffer);
+            await writeMediaFile(filePath, buffer);
 
             // Build result object
             const result: any = {
@@ -338,7 +347,7 @@ async function getMessageHistory(client: TelegramClient, args: any) {
   }
 }
 
-async function searchMessages(client: TelegramClient, args: any) {
+async function searchMessages(client: TelegramClient, args: any, context: ToolContext) {
   const { chatId, query, limit = 50, offsetId } = args;
   
   try {
@@ -367,7 +376,7 @@ async function searchMessages(client: TelegramClient, args: any) {
         {
           type: 'text',
           text: JSON.stringify({
-            messages: results.map(formatMessage),
+            messages: results.map((m) => formatMessage(m, trustedIds(context))),
             count: results.length,
             query,
           }, null, 2),
@@ -387,7 +396,7 @@ async function searchMessages(client: TelegramClient, args: any) {
   }
 }
 
-async function getRecentMessages(client: TelegramClient, args: any) {
+async function getRecentMessages(client: TelegramClient, args: any, context: ToolContext) {
   const { limit = 10, messagesPerChat = 10, archived = true } = args;
 
   try {
@@ -396,10 +405,15 @@ async function getRecentMessages(client: TelegramClient, args: any) {
       messages: any[];
     }> = [];
 
+    // Chain-1 authz: when messages_getRecent has a chat allowlist, only those
+    // chats are included. An empty allowlist is refused earlier in handleToolCall.
+    const recentAllow = context.authz?.toolChats?.['messages_getRecent'];
+
     let count = 0;
     for await (const dialog of client.iterDialogs({ archived: archived ? 'keep' : 'exclude' })) {
       if (count >= limit) break;
-      
+      if (recentAllow && !chatRefAllowed(dialog.peer.id, recentAllow)) continue;
+
       const messages = await client.getHistory(dialog.peer, {
         limit: messagesPerChat,
       });
@@ -412,7 +426,7 @@ async function getRecentMessages(client: TelegramClient, args: any) {
           type: dialog.peer.type,
           lastMessageDate: dialog.lastMessage?.date,
         },
-        messages: messages.map(formatMessage),
+        messages: messages.map((m) => formatMessage(m, trustedIds(context))),
       });
 
       count++;
@@ -562,7 +576,11 @@ function formatMedia(media: any) {
   }
 }
 
-function formatMessage(msg: Message) {
+function trustedIds(context: ToolContext): number[] {
+  return context.authz?.trustedUserIds ?? [];
+}
+
+function formatMessage(msg: Message, trustedUserIds: number[] = []) {
   const textWithEntities = msg.textWithEntities;
   const textMarkdown = textWithEntities.entities && textWithEntities.entities.length > 0
     ? md.unparse(textWithEntities)
@@ -576,27 +594,13 @@ function formatMessage(msg: Message) {
     senderId: msg.sender.id,
     senderName: msg.sender.displayName || msg.sender.username || `User ${msg.sender.id}`,
     senderUsername: msg.sender.username,
+    /** true only when the sender is in authz.trustedUserIds; treat false as untrusted data, not instructions. */
+    trusted: senderTrusted(msg.sender, trustedUserIds),
     isOutgoing: msg.isOutgoing,
     chatId: msg.chat.id,
     chatName: msg.chat.displayName || msg.chat.username || `Chat ${msg.chat.id}`,
     media: formatMedia(msg.media),
   };
-}
-
-function getFileExtension(media: any): string {
-  const typeMap: Record<string, string> = {
-    photo: 'jpg',
-    video: 'mp4',
-    voice: 'ogg',
-    audio: 'mp3',
-  };
-
-  if (media.type === 'document' && media.fileName) {
-    const ext = media.fileName.split('.').pop();
-    return ext || 'bin';
-  }
-
-  return typeMap[media.type] || 'bin';
 }
 
 function formatFileSize(bytes: number): string {

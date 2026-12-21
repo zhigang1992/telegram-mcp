@@ -42,9 +42,18 @@ export async function handleCallTools(
   }
 }
 
+/** ring duration must be a sane number of seconds; negatives or NaN used to
+ *  produce a negative timeout (instant hangup) or an unbounded wait. */
+export function clampRingSeconds(value: unknown): number {
+  const n = Number(value);
+  if (!Number.isFinite(n)) return 15;
+  return Math.min(Math.max(Math.floor(n), 1), 60);
+}
+
 async function requestCall(client: TelegramClient, args: any) {
-  const { chatId, video = false, ringDurationSeconds = 15 } = args;
-  const ringMs = Math.min(ringDurationSeconds, 60) * 1000;
+  const { chatId, video = false } = args;
+  const ringSec = clampRingSeconds(args.ringDurationSeconds);
+  const ringMs = ringSec * 1000;
 
   try {
     const userId = await client.resolveUser(
@@ -79,7 +88,8 @@ async function requestCall(client: TelegramClient, args: any) {
       _: 'phone.requestCall',
       video,
       userId,
-      randomId: Math.floor(Math.random() * 0x7fffffff),
+      // crypto-random call id (was Math.random).
+      randomId: crypto.getRandomValues(new Uint32Array(1))[0] & 0x7fffffff,
       gAHash,
       protocol: {
         _: 'phoneCallProtocol',
@@ -127,7 +137,7 @@ async function requestCall(client: TelegramClient, args: any) {
             success: true,
             callId: phoneCall.id.toString(),
             video,
-            ringDurationSeconds: Math.min(ringDurationSeconds, 60),
+            ringDurationSeconds: ringSec,
           }, null, 2),
         },
       ],

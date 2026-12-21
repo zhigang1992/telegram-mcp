@@ -69,11 +69,13 @@ export async function sendWebhook(
   } catch (e: any) {
     throw new WebhookError(`request failed: ${e?.message ?? e}`, null);
   }
-  // Drain the body so the connection can be reused.
-  const text = await res.text().catch(() => '');
+  // Drain the body so the connection can be reused. the body is
+  // deliberately NOT kept — it can echo message content or secrets, and it
+  // would outlive the message in deliveries.last_error and the logs.
+  await res.text().catch(() => '');
   if (res.status >= 200 && res.status < 300) return;
   const retryAfter = parseRetryAfter(res.headers.get('retry-after'));
-  throw new WebhookError(`HTTP ${res.status}${text ? `: ${text.slice(0, 200)}` : ''}`, res.status, retryAfter);
+  throw new WebhookError(`HTTP ${res.status}`, res.status, retryAfter);
 }
 
 function parseRetryAfter(v: string | null): number | null {
