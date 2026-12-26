@@ -56,6 +56,7 @@ describe('daemon MCP HTTP endpoint', () => {
       'dialogs_list',
       'messages_getHistory',
       'messages_getRecent',
+      'messages_react',
       'messages_search',
       'messages_sendFile',
       'messages_sendText',
