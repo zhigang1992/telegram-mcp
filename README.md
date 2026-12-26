@@ -443,6 +443,7 @@ Environment variables:
 | --- | --- | --- |
 | `messages_sendText` | Send a text message | `chatId`*, `text`*, `replyToMessageId` |
 | `messages_sendFile` | Send a local file ([details](#sending-files)) | `chatId`*, `filePath`*, `caption`, `asPhoto` (false), `replyToMessageId` |
+| `messages_react` | React to a message with one Unicode emoji, or remove your reaction with an empty `emoji`. If the chat rejects the emoji, the error lists the ones it allows | `chatId`*, `messageId`*, `emoji` |
 | `messages_getHistory` | Read a chat's messages | `chatId`*, `limit` (100, max 100), `offsetId`, `includeMedia` (false; saves media to temp files) |
 | `messages_search` | Search one chat or all | `query`*, `chatId`, `limit` (50), `offsetId` (only with `chatId`) |
 | `messages_getRecent` | Recent messages across chats | `limit` (10 chats), `messagesPerChat` (10), `archived` (true) |

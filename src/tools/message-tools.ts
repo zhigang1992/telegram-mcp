@@ -1,4 +1,4 @@
-import type { TelegramClient, Dialog, Message } from '@mtcute/bun';
+import type { TelegramClient, Dialog, Message, tl } from '@mtcute/bun';
 import type { ToolContext, ToolInfo } from './index.js';
 import { md } from '@mtcute/markdown-parser';
 import { checkSendableFile, MAX_FILE_BYTES, MAX_PHOTO_BYTES } from './sendable-file.js';
@@ -57,6 +57,29 @@ export const messageTools: ToolInfo[] = [
         },
       },
       required: ['chatId', 'filePath'],
+    },
+  },
+  {
+    name: 'messages_react',
+    description:
+      'React to a message with an emoji, replacing your earlier reaction on it. Leave emoji empty to remove your reaction. If the chat does not allow the emoji, the error lists the ones it allows.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        chatId: {
+          type: 'string',
+          description: 'Chat/User ID or username the message is in',
+        },
+        messageId: {
+          type: 'number',
+          description: 'ID of the message to react to',
+        },
+        emoji: {
+          type: 'string',
+          description: 'One Unicode emoji, e.g. 👍 ❤ 🔥 🎉 😁. Empty or omitted removes your reaction',
+        },
+      },
+      required: ['chatId', 'messageId'],
     },
   },
   {
@@ -151,6 +174,8 @@ export async function handleMessageTools(
       return await sendTextMessage(client, args);
     case 'messages_sendFile':
       return await sendFile(client, args, context);
+    case 'messages_react':
+      return await react(client, args);
     case 'messages_getHistory':
       return await getMessageHistory(client, args);
     case 'messages_search':
@@ -245,6 +270,76 @@ async function sendFile(client: TelegramClient, args: any, context: ToolContext)
       isError: true,
     };
   }
+}
+
+async function react(client: TelegramClient, args: any) {
+  const { chatId, messageId } = args;
+  const emoji = typeof args.emoji === 'string' ? args.emoji.trim() : '';
+  const chat = Number.isNaN(Number(chatId)) ? chatId : Number(chatId);
+
+  try {
+    const message = await client.sendReaction({ chatId: chat, message: messageId, emoji: emoji || null });
+    return {
+      content: [
+        {
+          type: 'text',
+          text: JSON.stringify({
+            success: true,
+            chatId,
+            messageId,
+            reaction: emoji || null,
+            reactions: message?.reactions?.reactions.map((r) => ({
+              emoji: typeof r.emoji === 'string' ? r.emoji : `custom:${r.emoji}`,
+              count: r.count,
+              mine: r.order !== null,
+            })),
+          }, null, 2),
+        },
+      ],
+    };
+  } catch (error: any) {
+    let hint = '';
+    if (error.text === 'REACTION_INVALID') {
+      hint = await allowedReactions(client, chat).then(
+        (list) => ` (${list})`,
+        () => '',
+      );
+    }
+    return {
+      content: [
+        {
+          type: 'text',
+          text: `Error reacting to message: ${error.message}${hint}`,
+        },
+      ],
+      isError: true,
+    };
+  }
+}
+
+/** Describes the emoji reactions a chat allows, for an error message. */
+async function allowedReactions(client: TelegramClient, chat: string | number): Promise<string> {
+  const peer = await client.resolvePeer(chat);
+  let set: tl.TypeChatReactions | undefined;
+  if (peer._ === 'inputPeerChannel' || peer._ === 'inputPeerChannelFromMessage') {
+    set = (await client.getFullChat(peer)).availableReactions ?? undefined;
+  } else if (peer._ === 'inputPeerChat') {
+    const res = await client.call({ _: 'messages.getFullChat', chatId: peer.chatId });
+    set = (res.fullChat as tl.RawChatFull).availableReactions;
+  }
+
+  if (set?._ === 'chatReactionsNone') return 'reactions are turned off in this chat';
+  if (set?._ === 'chatReactionsSome') {
+    const list = set.reactions.flatMap((r) => (r._ === 'reactionEmoji' ? [r.emoticon] : []));
+    return list.length ? `allowed here: ${list.join(' ')}` : 'this chat only allows custom emoji reactions';
+  }
+
+  // Private chats, and groups that allow every standard reaction.
+  const res = await client.call({ _: 'messages.getAvailableReactions', hash: 0 });
+  if (res._ !== 'messages.availableReactions') return '';
+  const premium = (await client.storage.self.fetch())?.isPremium ?? false;
+  const list = res.reactions.filter((r) => !r.inactive && (premium || !r.premium)).map((r) => r.reaction);
+  return `allowed here: ${list.join(' ')}`;
 }
 
 async function getMessageHistory(client: TelegramClient, args: any) {
